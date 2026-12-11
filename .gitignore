@@ -1,0 +1,57 @@
+# ===== 本机配置与敏感信息 =====
+config.json
+config - 副本.json
+web/access_token.txt
+
+# ===== 运行时数据（素材库、缩略图、诊断产物） =====
+data/
+
+# ===== Python 缓存 =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+
+# ===== IDE / 编辑器 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 日志与临时文件 =====
+*.log
+*.tmp
+*.bak
+*~
+
+# ===== 剪辑产物 =====
+edit/
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# ===== 开发过程文件 =====
+交接说明-编辑器改造遗留.md
+改造计划-*.md
+改造记录-主界面科幻化.md
+改造记录/
+p6-idle-1440.png
+p7-work-1440.png
+p7-work-390.png
+
+# ===== 测试文件 =====
+tests/
+
+# 说明：ffmpeg/ 与 models/ 通过 Git LFS 跟踪，不在此排除

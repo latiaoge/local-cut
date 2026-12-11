@@ -1,0 +1,4352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本机剪片台 · LOCAL CUT</title>
+<style>
+  /* ===== 科幻工作台（HUD）视觉层 =====
+     变量名沿用旧名（--bg/--panel/--line/--accent…），因为 JS 里有用内联样式
+     直接引用它们（画幅对比图、库卡片）。改的是取值，不是名字。 */
+  :root{
+    --void:#04070c; --bg:#04070c;
+    --panel:rgba(9,17,25,.86); --panel2:#0a1620;
+    --line:rgba(0,229,255,.16); --line2:rgba(0,229,255,.42);
+    --text:#e0f0ff; --muted:#5d7d95; --dim:#3a5468;
+    --accent:#00e5ff; --accent2:#00e676; --teal:#22d3ee;
+    --warn:#ffab00; --err:#ff3b57; --green:#00e676;
+    --radius:2px;
+    --mono:ui-monospace,"JetBrains Mono",Consolas,"Cascadia Mono",monospace;
+    --ui:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font:14px/1.55 var(--ui); -webkit-font-smoothing:antialiased;
+  }
+  /* 坐标网格 + 扫描线：纯 CSS，不用图。网格从顶部往下淡出，避免整屏花。 */
+  body::before{
+    content:""; position:fixed; inset:0; z-index:0; pointer-events:none;
+    background-image:
+      linear-gradient(rgba(0,229,255,.05) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(0,229,255,.05) 1px,transparent 1px);
+    background-size:40px 40px,40px 40px;
+    -webkit-mask-image:radial-gradient(120% 90% at 50% 0,#000 35%,transparent 100%);
+    mask-image:radial-gradient(120% 90% at 50% 0,#000 35%,transparent 100%);
+  }
+  body::after{
+    content:""; position:fixed; inset:0; z-index:60; pointer-events:none;
+    background:repeating-linear-gradient(180deg,rgba(0,229,255,.035) 0 1px,transparent 1px 4px);
+    opacity:.6;
+  }
+  main{position:relative; z-index:1}
+  header, .foot, .overlay{position:relative; z-index:2}
+  .overlay{z-index:70}
+
+  /* ---------- 顶栏：指令台 ---------- */
+  header{
+    display:flex; align-items:center; gap:14px; padding:0 18px; height:58px;
+    position:sticky; top:0; z-index:10;
+    background:linear-gradient(180deg,rgba(6,16,24,.97),rgba(4,9,14,.92));
+    border-bottom:1px solid var(--line2);
+    box-shadow:0 0 0 1px rgba(0,229,255,.06) inset,0 10px 30px -18px rgba(0,229,255,.4);
+  }
+  header h1{
+    margin:0; font:700 13px/1 var(--mono); letter-spacing:.18em; text-transform:uppercase;
+    color:#dff7ff; display:flex; align-items:center; gap:9px; white-space:nowrap;
+    text-shadow:0 0 14px rgba(0,229,255,.35);
+  }
+  /* 主名 + 英文副标：两行竖排。副标是身份说明，不是可点的标签，所以用小字贴在主名下面，
+     不再占右侧那片地方（原来那条 .tag 就是它，重复了） */
+  header h1 .brand{display:flex; flex-direction:column; gap:3px; min-width:0}
+  header h1 .nm{font:700 13px/1 var(--mono); letter-spacing:.18em; color:#dff7ff}
+  header h1 .sub{font:600 9px/1 var(--mono); letter-spacing:.16em; color:var(--muted);
+    text-transform:uppercase; white-space:nowrap}
+  header h1::before{
+    content:""; width:9px; height:9px; background:var(--accent); flex:none;
+    clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+    box-shadow:0 0 10px var(--accent);
+  }
+  header .spacer{flex:1}
+  header .hudclock{
+    font:600 11px/1 var(--mono); letter-spacing:.14em; color:var(--muted);
+    font-variant-numeric:tabular-nums;
+  }
+  #status{
+    font:600 11px/1 var(--mono); letter-spacing:.14em; text-transform:uppercase;
+    color:var(--text); display:flex; align-items:center; gap:7px; white-space:nowrap;
+  }
+  header .dot{
+    width:7px; height:7px; background:var(--dim); display:inline-block;
+    clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+  }
+  header .dot.on{background:var(--accent); box-shadow:0 0 10px var(--accent); animation:hudpulse 2s infinite}
+
+  main{
+    display:grid; grid-template-columns:minmax(360px,420px) 1fr; gap:14px;
+    padding:14px 18px 8px; align-items:start;
+  }
+  @media (max-width:1080px){
+    main{grid-template-columns:1fr; padding:12px}
+    .col-right{order:-1}            /* 手机上先看监视框，再改参数 */
+  }
+  /* 手机上顶栏一行放不下：藏掉标语和时钟，模式标签单独占一行 */
+  @media (max-width:720px){
+    header{height:auto; padding:9px 12px; flex-wrap:wrap; gap:8px 10px}
+    header h1 .nm{font-size:11px; letter-spacing:.12em}
+    header .hudclock, header .spacer{display:none}
+    #status{order:2; margin-left:auto}
+    .modes{order:3; width:100%; margin-left:0; justify-content:space-between}
+    .mode{flex:1; text-align:center; padding:8px 4px}
+    /* 手机上顶栏放不下第四项：让它单独占一行，排在那组切换按钮下面 */
+    .launch{order:4; width:100%; margin-left:0; justify-content:center; padding:8px 6px; letter-spacing:.04em}
+    main{padding:10px; gap:10px}
+    .panel{padding:11px 12px 13px}
+  }
+
+  /* ---------- 作业模式：点开始后接管页面，退出只还原布局，任务照跑 ---------- */
+  #workBar{display:none; align-items:center; gap:12px; margin:12px 18px 0; padding:8px 12px;
+    border:1px solid var(--line); background:rgba(0,229,255,.05); color:#cfe8f7;
+    font:12.5px/1.5 var(--mono);
+    clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px))}
+  #workBar:not([hidden]){display:flex}
+  #workBar .wk{color:var(--accent); letter-spacing:.14em; font-size:10.5px; white-space:nowrap}
+  #workBar .wsum{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  #workExit[hidden]{display:none}
+  #workExit{white-space:nowrap; border-color:rgba(255,171,0,.5); color:var(--amber)}
+  body[data-mode="work"] main{grid-template-columns:1fr; padding-top:10px}
+  body[data-mode="work"] .col-left{display:none}          /* 表单收成上面那条指令带 */
+  body[data-mode="work"] .mon{max-width:min(100%,calc(56vh * 16 / 9)); margin:0 auto}
+  /* 左列已收起，那句"点左边素材列表"会指错地方，作业时藏掉 */
+  body[data-mode="work"] #srcName{display:none}
+
+  /* ---------- P10 SWARM：多光标（每个光标对应一个真实锚点） ----------
+     位置用 translate3d 走合成层；颜色走 currentColor，交给 .swcur 与 .swcur.ok。
+     不用 filter / 常驻 box-shadow：同一台机器上还在跑 ffmpeg 编码。 */
+  .swcur{
+    position:fixed; left:0; top:0; width:14px; height:18px; z-index:60;
+    pointer-events:none; color:rgba(205,248,255,.96); opacity:0;
+    transition:opacity .3s ease; will-change:transform;
+  }
+  .swcur.on{opacity:1}
+  .swcur.ok{color:rgba(158,255,196,.98)}
+  /* 落点垫一层暗底：压住下面的青色日志字，箭头才浮得出来 */
+  .swcur::before{
+    content:""; position:absolute; left:-7px; top:-6px; width:28px; height:30px;
+    border-radius:50%; background:radial-gradient(circle,rgba(2,8,14,.92),rgba(2,8,14,0) 72%);
+    opacity:0; transition:opacity .2s ease;
+  }
+  .swcur.on::before{opacity:1}
+  .swcur svg{display:block; width:14px; height:18px; overflow:visible;
+    transform-origin:50% 82%; transition:transform .11s ease;
+    filter:drop-shadow(0 0 2px rgba(0,229,255,.85))}
+  .swcur.tap svg{transform:scale(.76)}       /* 按下去那一下：手往下压 */
+  .swcur svg path{stroke-linecap:round; stroke-linejoin:round}
+  /* 按下涟漪：落点上扩散一圈，560ms 后自己消失（WAAPI 驱动，不占 CSS 类） */
+  .swrip{
+    position:fixed; left:0; top:0; width:14px; height:14px; border-radius:50%;
+    border:1px solid rgba(0,229,255,.9); pointer-events:none; z-index:59;
+    opacity:0; will-change:transform,opacity;
+  }
+  /* 目标被按：外框亮一圈 + 提亮。用 outline 而不是内发光——
+     日志区那种大块用 inset 光会鼓成一团横带，outline 在任何尺寸上都只是一圈边 */
+  .sw-hit{
+    outline:1px solid rgba(0,229,255,.95) !important;
+    outline-offset:1px;
+    filter:brightness(1.32) !important;
+  }
+  @media (prefers-reduced-motion: reduce){ .swcur,.swrip{display:none} }
+
+  /* ---------- 面板：切角 + 角标 ---------- */
+  .panel{
+    position:relative; background:var(--panel); border:1px solid var(--line);
+    border-radius:0; padding:13px 16px 15px;
+    clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px));
+  }
+  .panel + .panel{margin-top:14px}
+  .panel::before,.panel::after{content:""; position:absolute; width:13px; height:13px;
+    pointer-events:none; transition:transform .18s ease, opacity .18s ease; opacity:.75}
+  .panel::before{top:5px; right:5px; border-top:1px solid var(--line2); border-right:1px solid var(--line2)}
+  .panel::after{bottom:5px; left:5px; border-bottom:1px solid var(--line2); border-left:1px solid var(--line2)}
+  .panel:hover::before{transform:translate(2px,-2px); opacity:1}
+  .panel:hover::after{transform:translate(-2px,2px); opacity:1}
+  .panel h2{
+    display:flex; align-items:center; gap:8px; margin:0 0 12px; padding-bottom:9px;
+    border-bottom:1px solid rgba(0,229,255,.12);
+    font:600 10px/1.3 var(--mono); letter-spacing:.16em; text-transform:uppercase;
+    color:var(--muted);
+  }
+  .panel h2 .mod{
+    color:var(--accent); font-weight:700; letter-spacing:.14em; flex:none;
+    text-shadow:0 0 10px rgba(0,229,255,.45);
+  }
+  .panel h2 .ttl{color:#cfe8f7; font:600 12px/1.3 var(--ui); letter-spacing:.06em}
+  .panel h2 .ttl::before{content:"//"; color:rgba(0,229,255,.35); margin:0 7px 0 2px; font-family:var(--mono)}
+  .hint{color:var(--muted); font-size:12px; margin:6px 0 0}
+  .hint code, p code{
+    font:11px var(--mono); color:#8fe9ff; background:rgba(0,229,255,.08);
+    border:1px solid var(--line); padding:1px 5px;
+  }
+  .row{display:flex; gap:8px; align-items:center}
+  .grow{flex:1; min-width:0}
+  .modes{display:flex; gap:2px; padding:2px; border:1px solid var(--line); background:rgba(0,229,255,.03)}
+  .mode{
+    font:600 11px/1 var(--mono); letter-spacing:.12em; text-transform:uppercase;
+    padding:7px 12px; background:transparent; border:1px solid transparent; color:var(--muted);
+    border-radius:0;
+  }
+  .mode:hover{color:var(--text); border-color:var(--line); background:rgba(0,229,255,.06)}
+  .mode.on{color:#03121a; background:var(--accent); border-color:var(--accent);
+    box-shadow:0 0 18px rgba(0,229,255,.45)}
+  /* 「时间线剪辑」不是第四个模式页：点了会开一个新标签进 /edit。所以它不放进那组切换按钮里，
+     用顶栏动作按钮的长相（下划线 + ↗），免得点了一下却发现没换页 */
+  .launch{
+    font:600 11px/1 var(--mono); letter-spacing:.1em; padding:7px 9px; margin-left:9px;
+    display:inline-flex; align-items:center; gap:5px; text-decoration:none;
+    white-space:nowrap; flex:none;
+    color:var(--accent); background:rgba(0,229,255,.04);
+    border-bottom:1px solid rgba(0,229,255,.4);
+    transition:background .15s, color .15s, border-color .15s;
+  }
+  .launch .arw{font-size:10px; line-height:1; opacity:.6}
+  .launch:hover{background:rgba(0,229,255,.12); color:#eafcff;
+    border-bottom-color:var(--accent)}
+  .launch:hover .arw{opacity:1}
+  /* 720~1080 这段顶栏本来就挤：右边开关会被切。入口要占一截，先把英文副标收起来 */
+  @media (max-width:1080px){ header h1 .sub{display:none} }
+  /* 768~960 这一段再挤一点：多出来的 CONF 会把右边开关顶出屏幕。
+     时钟是纯装饰（手机上本来就藏），CONF 留个齿轮够认，先收这两样。 */
+  @media (max-width:960px){
+    header .hudclock{display:none}
+    header #cfgBtn .lbl{display:none}
+  }
+
+  /* ---------- 控件 ---------- */
+  button{
+    font:inherit; font-size:12.5px; color:#cfe8f7; background:rgba(0,229,255,.05);
+    border:1px solid rgba(0,229,255,.24); border-radius:2px; padding:7px 12px;
+    cursor:pointer; white-space:nowrap;
+    transition:background .15s, border-color .15s, box-shadow .15s, color .15s;
+  }
+  button:hover{border-color:rgba(0,229,255,.62); background:rgba(0,229,255,.1);
+    box-shadow:inset 0 0 14px rgba(0,229,255,.12)}
+  button:active{box-shadow:inset 0 0 20px rgba(0,229,255,.32)}
+  button.primary{
+    position:relative; overflow:hidden; color:#e8fbff; font-weight:700;
+    letter-spacing:.14em; text-transform:uppercase; border-color:rgba(0,229,255,.7);
+    background:linear-gradient(180deg,rgba(0,229,255,.22),rgba(0,229,255,.07));
+    box-shadow:0 0 18px rgba(0,229,255,.2), inset 0 0 14px rgba(0,229,255,.12);
+  }
+  button.primary::after{
+    content:""; position:absolute; top:0; bottom:0; left:-45%; width:45%;
+    background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);
+    animation:sweep 1.8s linear infinite;
+  }
+  button.primary:hover{background:linear-gradient(180deg,rgba(0,229,255,.32),rgba(0,229,255,.12))}
+  button.primary:disabled{opacity:.4; cursor:not-allowed}
+  button.primary:disabled::after{animation:none}
+  button.ghost{background:transparent}
+  button.tiny{padding:3px 7px; font:11px var(--mono); letter-spacing:.06em}
+  button.danger:hover{border-color:var(--err); color:#ffbcc6;
+    box-shadow:inset 0 0 14px rgba(255,59,87,.18)}
+
+  input[type=text], input[type=password], textarea{
+    width:100%; font:inherit; color:var(--text); background:#071019;
+    border:1px solid var(--line); border-radius:2px; padding:9px 11px; outline:none;
+    transition:border-color .15s, box-shadow .15s;
+  }
+  input[type=text]::placeholder, input[type=password]::placeholder, textarea::placeholder{color:#41586c}
+  input[type=text]:focus, input[type=password]:focus, textarea:focus{border-color:var(--line2);
+    box-shadow:0 0 0 1px rgba(0,229,255,.12), inset 0 0 16px rgba(0,229,255,.08)}
+  /* 下拉框默认是系统白底，在暗色页面上像贴了张白纸；option 也得一起染 */
+  select{font:inherit; font-size:13px; color:var(--text); background:#071019;
+    border:1px solid var(--line); border-radius:2px; padding:8px 10px; outline:none;
+    cursor:pointer; max-width:100%}
+  select:focus{border-color:var(--line2); box-shadow:0 0 0 1px rgba(0,229,255,.12)}
+  select option, select optgroup{background:#0a1620; color:var(--text)}
+  textarea{resize:vertical; min-height:76px}
+  label.check{display:flex; gap:8px; align-items:center; color:var(--muted); font-size:12.5px; cursor:pointer}
+
+  /* 切片候选卡：标题 + 时间码 + 推荐理由，勾选框在左 */
+  .cand{display:flex; gap:8px; padding:9px 10px; border:1px solid var(--line);
+    border-radius:2px; margin-bottom:8px; cursor:pointer; align-items:flex-start; background:#071019}
+  .cand:hover{border-color:var(--line2)}
+  .cand input{margin-top:2px; flex:none; accent-color:var(--accent)}
+  .candbody{min-width:0; flex:1}
+  .candtitle{font-size:13px; font-weight:600; margin-bottom:2px; word-break:break-all}
+  .candmeta{font-size:11px; color:var(--muted); margin-bottom:3px; font-variant-numeric:tabular-nums}
+  .candreason{font-size:12px; color:#9aa7b8; line-height:1.45}
+  /* 切片产物卡：封面小图竖在左边，跟候选卡同一套排版 */
+  .slicecard{display:flex; gap:10px; padding:9px 10px; border:1px solid var(--line);
+    border-radius:2px; margin-bottom:8px; align-items:flex-start; background:#071019;
+    cursor:pointer}
+  .slicecard:hover{border-color:var(--line2)}
+  /* 正在监视框里放的那条：留个边，别让人找了半天不知道现在看的是哪条 */
+  .slicecard.on{border-color:var(--accent); box-shadow:0 0 12px rgba(0,229,255,.18)}
+  .slicethumb{width:58px; height:103px; object-fit:cover; flex:none; border-radius:2px;
+    border:1px solid var(--line2); background:#04090f}
+  .slicecard .actions{margin-top:6px; display:flex; flex-wrap:wrap; gap:6px}
+  label.check:hover{color:#a9cfe2}
+  input[type=checkbox]{appearance:none; -webkit-appearance:none; width:14px; height:14px; flex:none;
+    border:1px solid rgba(0,229,255,.35); background:#071019; cursor:pointer; position:relative}
+  input[type=checkbox]:checked{background:rgba(0,229,255,.22); border-color:var(--accent);
+    box-shadow:0 0 10px rgba(0,229,255,.35)}
+  input[type=checkbox]:checked::after{content:""; position:absolute; inset:2px; background:var(--accent);
+    clip-path:polygon(14% 52%,0 66%,40% 100%,100% 22%,84% 8%,38% 70%)}
+  /* 抠图面板的滑杆与取色器：默认样式在暗色下几乎看不见槽，得自己画 */
+  input[type=range]{-webkit-appearance:none; appearance:none; height:4px; border-radius:0;
+    background:#071019; border:1px solid var(--line); outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none; width:12px; height:16px;
+    border-radius:0; background:var(--accent); border:none; cursor:pointer;
+    box-shadow:0 0 10px rgba(0,229,255,.6); clip-path:polygon(0 0,100% 0,100% 70%,50% 100%,0 70%)}
+  input[type=color]{background:#071019; border:1px solid var(--line); border-radius:2px;
+    cursor:pointer; padding:2px; flex:none}
+
+  /* ---------- 素材列表 ---------- */
+  .files{display:flex; flex-direction:column; gap:5px; margin-bottom:8px}
+  .file{
+    display:flex; gap:8px; align-items:center; background:#071019;
+    border:1px solid var(--line); border-left:2px solid rgba(0,229,255,.35);
+    border-radius:0; padding:7px 9px; font-size:13px;
+  }
+  .file:hover{border-color:rgba(0,229,255,.4); background:#0a1822}
+  .file .idx{color:var(--accent); font:11px var(--mono); font-variant-numeric:tabular-nums; width:16px}
+  .file .name{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .file .sz{color:var(--muted); font:10.5px var(--mono)}
+  .empty{
+    border:1px dashed var(--line); border-radius:0; padding:17px; text-align:center;
+    color:var(--muted); font:12px var(--mono); margin-bottom:8px; letter-spacing:.05em;
+  }
+  .empty::before{content:"[ "; color:rgba(0,229,255,.45)}
+  .empty::after{content:" ]"; color:rgba(0,229,255,.45)}
+
+  /* ---------- 进度 ---------- */
+  .steps{display:flex; flex-direction:column; gap:1px}
+  .step{display:flex; align-items:center; gap:10px; padding:6px 0;
+    border-bottom:1px dashed rgba(0,229,255,.07)}
+  .step:last-child{border-bottom:0}
+  .step .ico{
+    width:15px; height:15px; border:1px solid var(--line); flex:none;
+    display:grid; place-items:center; font:10px var(--mono); color:var(--muted);
+    clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+  }
+  .step.running .ico{border-color:var(--accent); color:var(--accent);
+    animation:hudpulse 1.6s infinite}
+  .step.done .ico{border-color:var(--accent2); color:var(--accent2); background:rgba(0,230,118,.12)}
+  .step.failed .ico{border-color:var(--err); color:var(--err); background:rgba(255,59,87,.12)}
+  .step.skipped .ico{border-color:var(--line); color:var(--dim)}
+  .step.skipped .lbl{color:var(--muted); opacity:.6}
+  .step .lbl{flex:1; font-size:12.5px}
+  .step.pending .lbl{color:var(--muted)}
+  .step.running .lbl{color:#dff7ff}
+  .step .pct{font:10.5px var(--mono); color:var(--accent); font-variant-numeric:tabular-nums}
+
+  .bar{height:4px; background:#071019; border:1px solid var(--line); overflow:hidden; margin:11px 0 2px; position:relative}
+  .bar > i{display:block; height:100%; width:0; transition:width .4s;
+    background:linear-gradient(90deg,#007a92,#00e5ff 70%,#7ef9ff);
+    box-shadow:0 0 14px rgba(0,229,255,.6)}
+  .bar::after{content:""; position:absolute; inset:0; pointer-events:none;
+    background:linear-gradient(90deg,transparent 0,rgba(255,255,255,.35) 50%,transparent 100%);
+    transform:translateX(-100%); animation:sweep 2.4s linear infinite}
+
+  pre.log{
+    margin:0; background:#03080d; border:1px solid var(--line); border-radius:0;
+    padding:11px 12px; height:240px; overflow:auto;
+    font:11.5px/1.65 var(--mono); color:#7fd4e8; white-space:pre-wrap; word-break:break-all;
+    box-shadow:inset 0 0 40px rgba(0,229,255,.05);
+  }
+  pre.log::-webkit-scrollbar{width:8px}
+  pre.log::-webkit-scrollbar-track{background:#03080d}
+  pre.log::-webkit-scrollbar-thumb{background:rgba(0,229,255,.28)}
+
+  /* ---------- 成品 ---------- */
+  .out{display:flex; flex-direction:column; gap:12px}
+  video{width:100%; max-height:420px; background:#000; border-radius:0; border:1px solid var(--line)}
+  img.cover{width:100%; max-height:420px; object-fit:contain; background:#000;
+    border-radius:0; border:1px solid var(--line)}
+  .actions{display:flex; gap:8px; flex-wrap:wrap}
+
+  .badge{
+    display:inline-block; font:10px var(--mono); letter-spacing:.08em; padding:2px 7px;
+    background:rgba(0,229,255,.1); color:#8fe9ff; border:1px solid rgba(0,229,255,.3);
+  }
+  .err-box{
+    border:1px solid rgba(255,59,87,.45); border-left:3px solid var(--err);
+    background:rgba(255,59,87,.08); color:#ffbcc6; border-radius:0;
+    padding:10px 12px; font-size:12.5px; margin-top:10px; white-space:pre-wrap;
+  }
+  .warn-box{
+    border:1px solid rgba(255,171,0,.45); border-left:3px solid var(--warn);
+    background:rgba(255,171,0,.07); color:#ffdca6; border-radius:0;
+    padding:10px 12px; font-size:12.5px; margin-bottom:12px;
+  }
+  .warn-box b{color:#ffc966}
+  .warn-box ul{margin:6px 0 0; padding-left:18px}
+  .warn-box li{margin:3px 0; line-height:1.5}
+  .foot{color:var(--dim); font:10.5px var(--mono); letter-spacing:.1em;
+    padding:4px 20px 20px; text-transform:uppercase}
+  kbd{background:#0a1620; border:1px solid var(--line); border-radius:1px;
+    padding:0 4px; font:11px var(--mono); color:#8fe9ff}
+
+  /* ---------- 监视框（原片 + AI 覆盖层） ---------- */
+  .mon .monframe{
+    position:relative; aspect-ratio:16/9; background:
+      radial-gradient(120% 100% at 50% 0,rgba(0,40,55,.55),#02060a 70%);
+    border:1px solid rgba(0,229,255,.22); overflow:hidden; margin:2px 0 8px;
+    box-shadow:inset 0 0 60px rgba(0,229,255,.06);
+  }
+  .mon .monframe::after{content:""; position:absolute; left:0; right:0; bottom:0; height:2px;
+    background:rgba(0,229,255,.15); pointer-events:none}
+  #srcPlayer{
+    position:absolute; inset:0; width:100%; height:100%; object-fit:contain;
+    max-height:none; border:0; border-radius:0; background:#000;
+    cursor:default;
+  }
+  #srcName{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:0}
+
+  .monhud{position:absolute; inset:0; pointer-events:none; z-index:3; font-family:var(--mono);
+    color:#8fe9ff; opacity:1; transition:opacity .3s}
+  .monhud .cnr{position:absolute; width:16px; height:16px; border-color:rgba(0,229,255,.75); border-style:solid; border-width:0}
+  .monhud .cnr.tl{top:6px; left:6px; border-top-width:1px; border-left-width:1px}
+  .monhud .cnr.tr{top:6px; right:6px; border-top-width:1px; border-right-width:1px}
+  .monhud .cnr.bl{bottom:6px; left:6px; border-bottom-width:1px; border-left-width:1px}
+  .monhud .cnr.br{bottom:6px; right:6px; border-bottom-width:1px; border-right-width:1px}
+  .monhud .mgrid{
+    position:absolute; inset:0; opacity:.35;
+    background-image:
+      linear-gradient(rgba(0,229,255,.14) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(0,229,255,.14) 1px,transparent 1px);
+    background-size:11.11% 11.11%;
+    -webkit-mask-image:radial-gradient(60% 60% at 50% 50%,#000 30%,transparent 100%);
+    mask-image:radial-gradient(60% 60% at 50% 50%,#000 30%,transparent 100%);
+  }
+  .monhud .reticle{
+    position:absolute; left:50%; top:50%; width:64px; height:64px; margin:-32px 0 0 -32px;
+    border:1px solid rgba(0,229,255,.35); border-radius:50%;
+    animation:spin 9s linear infinite;
+  }
+  .monhud .reticle::before,.monhud .reticle::after{
+    content:""; position:absolute; background:rgba(0,229,255,.5);
+  }
+  .monhud .reticle::before{left:50%; top:-6px; bottom:-6px; width:1px; margin-left:-.5px}
+  .monhud .reticle::after{top:50%; left:-6px; right:-6px; height:1px; margin-top:-.5px}
+  .monhud .scan{
+    position:absolute; left:0; right:0; height:70px; top:-70px; opacity:0;
+    background:linear-gradient(180deg,transparent,rgba(0,229,255,.16) 60%,rgba(0,229,255,.5) 100%);
+    border-bottom:1px solid rgba(0,229,255,.8);
+  }
+  .monhud .cutline{
+    position:absolute; top:0; bottom:0; width:2px; left:-4px; opacity:0;
+    background:var(--err); box-shadow:0 0 16px var(--err);
+  }
+  .monhud .mtop{
+    position:absolute; top:10px; left:14px; right:14px; display:flex; justify-content:space-between;
+    font:10px/1 var(--mono); letter-spacing:.16em; color:rgba(143,233,255,.8);
+  }
+  .monhud .mtop #monRec{color:var(--accent)}
+  .monhud .mtel{
+    position:absolute; right:14px; top:32px; display:flex; flex-direction:column; gap:4px;
+    font:9.5px/1.2 var(--mono); letter-spacing:.1em; text-align:right;
+    color:rgba(143,233,255,.62);
+  }
+  .monhud .mtel div{display:flex; gap:8px; justify-content:flex-end}
+  .monhud .mtel b{color:rgba(0,229,255,.5); font-weight:400}
+  .monhud .mcap{
+    position:absolute; left:12%; right:12%; bottom:34px; min-height:30px;
+    display:flex; align-items:center; justify-content:center;
+    background:rgba(2,8,12,.78); border:1px solid rgba(0,229,255,.35);
+    color:#eafcff; font:13px/1.4 var(--ui); letter-spacing:.02em; text-align:center;
+    padding:5px 12px; opacity:0; transform:translateY(6px); transition:opacity .2s, transform .2s;
+  }
+  .monhud .mcap.on{opacity:1; transform:none}
+  .monhud .mcap .caret{display:inline-block; width:7px; height:14px; margin-left:4px;
+    background:var(--accent); animation:blink 1s steps(1) infinite}
+  .monhud .wave{
+    position:absolute; left:7%; right:7%; bottom:12px; height:15px; display:none;
+    align-items:flex-end; gap:2px; opacity:.9;
+  }
+  .monhud .wave.on{display:flex}
+  .monhud .wave i{flex:1; background:var(--accent); opacity:.75; height:20%;
+    animation:wave 1.1s ease-in-out infinite}
+  .monhud .cbox{
+    position:absolute; left:50%; top:50%; transform:translate(-50%,-50%);
+    width:96%; aspect-ratio:16/9; border:1px dashed rgba(0,229,255,.55); opacity:0;
+    transition:width .9s ease, aspect-ratio .9s ease, opacity .3s;
+    display:grid; place-items:center; font:10px/1 var(--mono); letter-spacing:.2em;
+    color:rgba(143,233,255,.8); background:rgba(0,229,255,.03);
+  }
+  .monhud .cbox span{background:rgba(2,8,12,.7); padding:3px 7px}
+
+  /* 阶段驱动：JS 只改 data-phase，动效交给 CSS */
+  .monframe[data-phase="idle"] .reticle{animation-duration:9s; opacity:.55}
+  .monframe[data-phase="idle"] .mtel{display:none}
+  /* 待机（还没选素材）看起来也得是"活的"：网格留着、扫描线慢慢过一遍。
+     这里曾经几乎全压到看不见（网格 .18、没有扫描线），截出来就是一块黑板。 */
+  .monframe[data-phase="idle"]:not(.has-video) .mgrid{opacity:.85}
+  .monframe[data-phase="idle"]:not(.has-video) .scan{opacity:.12;
+    animation:scan 9s ease-in-out infinite}
+  /* 待机时已经在放原片：准星和网格退到几乎看不见，别挡着看素材 */
+  .monframe.has-video[data-phase="idle"] .reticle{opacity:.12}
+  .monframe.has-video[data-phase="idle"] .mgrid{opacity:.18}
+  /* 静音路（keep）：不转写的这一整条工位，动效跟"检查素材"同一档。
+     没这一条时 phase=keep 在 CSS 里是空档——扫描线不动、准星按待机速度转，
+     一单静音作业从头到尾监视框像张静止的图，用户会以为特效坏了。 */
+  .monframe[data-phase="keep"] .reticle{animation-duration:3.4s}
+  .monframe[data-phase="keep"] .scan{opacity:1; animation:scan 2.8s ease-in-out infinite}
+  .monframe[data-phase="keep"] .mgrid{opacity:.45}
+  .monframe[data-phase="prepare"] .reticle,
+  .monframe[data-phase="merge"] .reticle{animation-duration:3.4s}
+  .monframe[data-phase="prepare"] .scan,
+  .monframe[data-phase="merge"] .scan,
+  .monframe[data-phase="transcribe"] .scan,
+  .monframe[data-phase="plan"] .scan{opacity:1; animation:scan 2.6s ease-in-out infinite}
+  .monframe[data-phase="transcribe"] .scan{animation-duration:1.5s}
+  .monframe[data-phase="transcribe"] .reticle{animation-duration:1.6s; border-style:dashed}
+  .monframe[data-phase="plan"] .cutline{opacity:1; animation:cut 1.6s ease-in-out infinite}
+  .monframe[data-phase="plan"] .reticle{border-color:rgba(255,59,87,.55); animation-duration:2.2s}
+  .monframe[data-phase="plan"] .cnr{border-color:rgba(255,59,87,.8)}
+  .monframe[data-phase="render"] .reticle{animation-duration:.9s; border-color:rgba(0,229,255,.8)}
+  .monframe[data-phase="render"] .scan{opacity:.7; animation:scan 1.2s linear infinite}
+  .monframe[data-phase="cover"] .mgrid,
+  .monframe[data-phase="audit"] .mgrid{opacity:.6}
+  .monframe[data-phase="done"] .cnr{border-color:rgba(0,230,118,.9)}
+  .monframe[data-phase="done"] .mtop #monRec{color:var(--green)}
+  .monframe[data-phase="fail"] .cnr{border-color:rgba(255,59,87,.9)}
+  .monframe[data-phase="fail"] .mtop #monRec{color:var(--err)}
+  .monframe[data-phase="fail"] .scan{opacity:.0}
+  .monframe[data-phase="fail"] .mcap{opacity:1; border-color:rgba(255,59,87,.6); color:#ffbcc6}
+
+  /* ---------- 拆条带 ---------- */
+  .segwrap{margin:2px 0 8px}
+  .seghead{display:flex; align-items:center; gap:8px; margin-bottom:5px;
+    font:9.5px/1 var(--mono); letter-spacing:.16em; color:var(--muted); text-transform:uppercase}
+  .seghead b{color:var(--accent); font-weight:400}
+  .seghead #segMeta{margin-left:auto; color:var(--dim); letter-spacing:.08em}
+  .segstrip{display:flex; gap:2px; height:26px}
+  .segstrip .seg{
+    position:relative; display:flex; align-items:center; justify-content:center;
+    font:9px/1 var(--mono); color:#8fe9ff; min-width:3px; overflow:hidden;
+    background:linear-gradient(180deg,rgba(0,229,255,.22),rgba(0,229,255,.07));
+    border:1px solid rgba(0,229,255,.35);
+    animation:segIn .45s ease both;
+  }
+  .segstrip .seg.gap{
+    background:repeating-linear-gradient(45deg,rgba(255,59,87,.22) 0 3px,rgba(255,59,87,.04) 3px 7px);
+    border-color:rgba(255,59,87,.4); color:rgba(255,59,87,.85);
+  }
+  .segstrip .seg.ghost{
+    background:transparent; border-style:dashed; border-color:rgba(0,229,255,.18);
+    color:var(--dim); letter-spacing:.16em; animation:none;
+  }
+  .segstrip .seg i{font-style:normal; opacity:.7}
+
+  /* P8：拆条带"打印"节奏。块本身已按 i*35ms 依次入，被删的缝额外红闪一次 */
+  .segstrip.cue .seg.gap{animation:segIn .45s ease both, gapFlash .5s ease both}
+  /* 决策那一拍的最后一下：全体静止 200ms —— 比任何动效都更像"算完了" */
+  .monhud.freeze,.monhud.freeze *{animation-play-state:paused !important}
+
+  /* ---------- P8b 真画面：原片垫底 + 帧缓冲拼贴（一个解码器、零后端） ---------- */
+  #pvVid{
+    position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+    background:#04070c; opacity:0; transition:opacity .5s; pointer-events:none; z-index:1;
+    /* 全局 video 那条 max-height:420px 会把画面按 420 高去 contain，竖屏片子在
+       610 高的框里只剩两条细缝、左右一大片黑——监视框里的画面必须是满的 */
+    max-height:none; border:0; border-radius:0;
+  }
+  #pvCanvas{
+    position:absolute; inset:0; width:100%; height:100%; opacity:0;
+    transition:opacity .5s; pointer-events:none; z-index:2; mix-blend-mode:screen;
+  }
+  /* 只有真的挂上素材才亮，没素材整块暗着，不冒充画面 */
+  .monframe[data-real="1"] #pvVid{opacity:.32}
+  .monframe[data-real="1"] #pvCanvas{opacity:.16}
+  /* 真画面接管时，手动预览的播放器（带控制条）必须让开，不能在 HUD 上叠一条进度条 */
+  .monframe[data-real="1"] #srcPlayer{opacity:0; pointer-events:none}
+  .monhud .mrev{
+    position:absolute; right:14px; bottom:12px; opacity:0;
+    font:10px var(--mono); letter-spacing:.14em; color:var(--accent);
+    background:rgba(2,10,18,.66); padding:2px 6px; border-radius:2px;
+    transition:opacity .2s;
+  }
+  .monhud .mrev.on{opacity:.9}
+  /* P10：成片态的两个键（切原片对比 / 开关声音）。HUD 整层 pointer-events:none，这里单独放开 */
+  .mcmp{display:inline-flex; gap:6px; margin-left:10px; vertical-align:middle}
+  .mcmp[hidden]{display:none}
+  .mcmp button{
+    font:10px var(--mono); letter-spacing:.1em; padding:2px 7px; cursor:pointer;
+    background:rgba(0,229,255,.06); color:var(--accent);
+    border:1px solid rgba(0,229,255,.45); border-radius:2px;
+  }
+  .mcmp button:hover{background:rgba(0,229,255,.2)}
+  .mcmp button.off{color:var(--muted); border-color:rgba(0,229,255,.25); background:none}
+  .segstrip .seg.thumb{
+    background-size:cover; background-position:center; color:#f2fbff;
+    text-shadow:0 0 3px #000,0 0 6px #000;
+  }
+
+  /* ---------- P8 帧栅格：源片按真实时长分格 ---------- */  .monhud .frm{
+    position:absolute; left:5%; right:5%; top:14%; bottom:24%;
+    display:grid; gap:1px; opacity:0; transition:opacity .3s;
+    grid-template-columns:repeat(var(--cols,20),1fr);
+    grid-auto-rows:1fr;
+  }
+  .monhud .frm.on{opacity:.9}
+  .monhud .frm i{
+    background:rgba(0,229,255,.03); border:1px solid rgba(0,229,255,.07);
+    transition:background .2s linear, border-color .2s linear;
+  }
+  .monhud .frm i.on{background:rgba(0,229,255,.2); border-color:rgba(0,229,255,.36)}
+  .monhud .frm i.dead{
+    background:repeating-linear-gradient(45deg,rgba(255,59,87,.2) 0 2px,
+      rgba(255,59,87,.02) 2px 5px);
+    border-color:rgba(255,59,87,.38);
+  }
+  /* 在放原片时栅格让位：看得清素材比看得清装饰重要 */
+  .monframe.has-video .frm{opacity:.4}
+
+  /* ---------- P8 工位表（一条泳道 = 流水线里一个真实步骤） ---------- */
+  .lanewrap{margin:2px 0 8px}
+  .lanes{display:flex; flex-direction:column; gap:5px}
+  .lane{
+    display:grid; grid-template-columns:118px 1fr 44px; align-items:center; gap:8px;
+    font:9.5px var(--mono); letter-spacing:.1em; color:rgba(143,233,255,.5);
+  }
+  .lane .lk{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .lane .lb{position:relative; height:5px; overflow:hidden;
+    background:rgba(0,229,255,.07); border:1px solid rgba(0,229,255,.12)}
+  .lane .lb i{position:absolute; inset:0; transform-origin:left center; transform:scaleX(0);
+    background:linear-gradient(90deg,rgba(0,229,255,.45),rgba(0,229,255,.95));
+    transition:transform .25s linear}
+  .lane .lv{text-align:right}
+  .lane[data-st="running"]{color:var(--accent)}
+  .lane[data-st="running"] .lk::before{content:"▸ "}
+  .lane[data-st="done"]{color:var(--green)}
+  .lane[data-st="done"] .lb i{background:var(--green)}
+  .lane[data-st="skipped"]{opacity:.45}
+  .lane[data-st="pending"] .lb i{background:rgba(0,229,255,.16)}
+
+  /* 决策结算：SAVED 读数滚上去 */
+  .monhud .msaved{
+    position:absolute; left:14px; bottom:12px; opacity:0; transform:translateY(5px);
+    font:10px var(--mono); letter-spacing:.14em; color:var(--err);
+    transition:opacity .18s, transform .18s;
+  }
+  .monhud .msaved.on{opacity:1; transform:none}
+
+  /* 入场：点开始那一瞬，角标从外向内收，栅格跟着起 */
+  .monframe[data-enter="1"] .cnr{animation:cnrIn .42s cubic-bezier(.2,.8,.2,1) both}
+  .monframe[data-enter="1"] .frm{animation:frmIn .55s ease both}
+  .monframe[data-enter="1"] .monhud{animation:hudIn .5s ease both}
+
+  /* ---------- 可收起进度面板 ---------- */
+  .panel.seq h2{cursor:pointer; margin-bottom:0; padding-bottom:0; border-bottom:0;
+    user-select:none}
+  .panel.seq h2 .seqmeta{
+    font:10px var(--mono); letter-spacing:.1em; color:var(--accent);
+    margin-left:auto; font-variant-numeric:tabular-nums;
+  }
+  .panel.seq h2 .chev{color:rgba(0,229,255,.7); transition:transform .2s; font-size:10px}
+  .panel.seq[data-open="1"] h2 .chev{transform:rotate(90deg)}
+  .panel.seq .seqbody{margin-top:11px; padding-top:10px; border-top:1px solid rgba(0,229,255,.1)}
+  .panel.seq[data-open="0"] .seqbody{display:none}
+  .panel.seq[data-open="0"]{padding-bottom:13px}
+
+  /* ---------- 弹窗（选文件 / 素材库） ---------- */
+  .overlay{
+    position:fixed; inset:0; background:rgba(2,6,10,.8); backdrop-filter:blur(4px);
+    display:none; place-items:center; z-index:70; padding:24px;
+  }
+  .overlay.show{display:grid}
+  .modal{
+    width:min(860px,100%); max-height:82vh; background:rgba(7,16,24,.97);
+    border:1px solid var(--line2); border-radius:0; display:flex; flex-direction:column;
+    overflow:hidden; box-shadow:0 0 0 1px rgba(0,229,255,.08),0 30px 80px rgba(0,0,0,.7),
+      0 0 60px -20px rgba(0,229,255,.35);
+    clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px));
+  }
+  .modal header{
+    border-bottom:1px solid var(--line); padding:12px 16px; background:transparent;
+    position:static; height:auto;
+  }
+  .modal header strong{font:600 11px var(--mono); letter-spacing:.16em; text-transform:uppercase; color:#cfe8f7}
+  .modal .bread{
+    padding:9px 16px; font:11px var(--mono); color:var(--muted);
+    border-bottom:1px solid var(--line); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  }
+  .modal .quick{display:flex; gap:6px; padding:10px 16px 0; flex-wrap:wrap}
+  .modal .linkrow{display:flex; gap:8px; padding:10px 16px 0}
+  .modal .linkmsg{padding:6px 16px 0; font-size:12px; color:var(--muted); min-height:16px}
+  .modal .linkmsg.bad{color:#ffbcc6}
+  .modal .list{overflow:auto; padding:8px 8px 12px; flex:1}
+  .modal .rowitem{
+    display:flex; gap:9px; align-items:center; padding:7px 10px; cursor:pointer; font-size:13px;
+    border-left:2px solid transparent;
+  }
+  .modal .rowitem:hover{background:rgba(0,229,255,.07)}
+  .modal .rowitem.sel{background:rgba(0,229,255,.13); border-left-color:var(--accent)}
+  .modal .rowitem .ic{width:16px; text-align:center; color:var(--muted); font:12px var(--mono)}
+  .modal .rowitem .nm{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .modal .rowitem .sz{color:var(--muted); font:10.5px var(--mono)}
+  .modal footer{
+    border-top:1px solid var(--line); padding:12px 16px; display:flex; gap:8px;
+    align-items:center; background:transparent;
+  }
+  .modal .tabs{display:flex; gap:2px; padding:8px 16px 0}
+  .modal .tab{
+    background:transparent; border:1px solid transparent; color:var(--muted);
+    font:600 11px var(--mono); letter-spacing:.1em; text-transform:uppercase;
+    padding:6px 12px; cursor:pointer;
+  }
+  .modal .tab:hover{color:var(--text); border-color:var(--line)}
+  .modal .tab.on{color:#03121a; background:var(--accent); border-color:var(--accent)}
+  .modal .tab .badge{margin-left:6px}
+  .libbar{display:flex; gap:8px; align-items:center; padding:10px 16px 0}
+  .libbar input{flex:1}
+  .libview{flex:1; overflow:auto; padding:12px 16px 14px}
+  .libgrid{display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px}
+  .libcard{
+    border:1px solid var(--line); overflow:hidden; cursor:pointer;
+    background:#071019; position:relative;
+  }
+  .libcard:hover{border-color:rgba(0,229,255,.45)}
+  .libcard.sel{border-color:var(--accent); box-shadow:0 0 0 1px var(--accent),0 0 18px rgba(0,229,255,.25)}
+  .libcard.sel::after{
+    content:"✓"; position:absolute; top:5px; right:5px; width:17px; height:17px;
+    background:var(--accent); color:#03121a; border-radius:0; font:12px/17px var(--mono);
+    text-align:center;
+  }
+  .libcard.gone{opacity:.42; cursor:not-allowed}
+  .libcard.gone:hover{border-color:var(--line)}
+  .libthumb{aspect-ratio:16/10; background:#040a10; display:grid; place-items:center; overflow:hidden}
+  .libthumb img{width:100%; height:100%; object-fit:cover; display:block}
+  .libthumb span{font:10.5px var(--mono); color:var(--muted); padding:0 8px; text-align:center}
+  .libmeta{padding:6px 9px 7px}
+  .libname{font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .libsub{font:10px var(--mono); color:var(--muted); margin-top:2px; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap}
+  .libsub.bad{color:var(--warn)}
+
+  /* ---------- 配置弹窗（P17）：换模型 / 存 Key / 原地重启 ---------- */
+  .modal.narrow{width:min(520px,100%)}
+  .cfgbody{overflow:auto; padding:12px 16px 14px; flex:1}
+  .cfgsec{margin:14px 0 0; padding-top:12px; border-top:1px solid rgba(0,229,255,.12)}
+  .cfgsec.first{margin-top:0; padding-top:0; border-top:0}
+  .cfgsec h4{margin:0 0 8px; font:600 10.5px var(--mono); letter-spacing:.16em;
+    text-transform:uppercase; color:#8fe9ff}
+  .cfgrow{display:flex; gap:9px; align-items:center; margin-bottom:7px}
+  .cfgrow > span{width:72px; flex:none; font:11px var(--mono); color:var(--muted)}
+  .cfgrow > input{flex:1; min-width:0}
+  .cfgnote{font-size:11.5px; color:var(--muted); line-height:1.6; margin:3px 0 0}
+  .cfgnote.ok{color:#9effc4}
+  .cfgnote.bad{color:#ffbcc6}
+
+  /* .row 之类把 display 写成 flex 的元素，会盖掉 hidden 自带的 display:none。
+     没有这条，判断「要不要显示某一行」就永远显示。 */
+  [hidden]{display:none !important}
+  /* 一句话入口的方案卡：复述一句、列动作、把要问的和拒绝的分开摆 */
+  .nl-say{font-size:12.5px; color:var(--text); background:#071019; border:1px solid var(--line);
+    border-left:2px solid var(--accent); padding:9px 11px; margin-bottom:8px; line-height:1.55}
+  .nl-acts{margin:0 0 8px; padding-left:18px; font:12px/1.6 var(--ui); color:var(--muted)}
+  .nl-acts li{margin:2px 0}
+  .nl-acts b{color:#8fe9ff}
+  .nl-ask,.nl-bad{padding:8px 11px; font-size:12px; margin-bottom:8px; line-height:1.55}
+  .nl-ask{ border:1px solid rgba(255,171,0,.4); border-left:2px solid var(--warn);
+    background:rgba(255,171,0,.07); color:#ffdca6}
+  .nl-bad{ border:1px solid rgba(255,59,87,.42); border-left:2px solid var(--err);
+    background:rgba(255,59,87,.07); color:#ffbcc6}
+  .nl-ask b,.nl-bad b{display:block; margin-bottom:3px; font-weight:600}
+  .nl-ask ul,.nl-bad ul{margin:0; padding-left:16px}
+
+  /* ---------- 动效 ---------- */
+  @keyframes hudpulse{0%,100%{box-shadow:0 0 0 0 rgba(0,229,255,.45)}50%{box-shadow:0 0 0 5px rgba(0,229,255,0)}}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(0,229,255,.45)}50%{box-shadow:0 0 0 5px rgba(0,229,255,0)}}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @keyframes scan{0%{top:-70px; opacity:0}12%{opacity:1}88%{opacity:1}100%{top:100%; opacity:0}}
+  @keyframes cut{0%{left:-4px; opacity:0}15%{opacity:1}85%{opacity:1}100%{left:100%; opacity:0}}
+  @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
+  @keyframes wave{0%,100%{height:18%}50%{height:100%}}
+  @keyframes sweep{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
+  @keyframes segIn{from{transform:scaleX(.15); opacity:.2}to{transform:none; opacity:1}}
+  @keyframes gapFlash{0%{background-color:rgba(255,59,87,.85)}100%{background-color:transparent}}
+  @keyframes cnrIn{from{opacity:0; transform:scale(2.2)}to{opacity:1; transform:none}}
+  @keyframes frmIn{from{opacity:0; transform:scale(.985)}to{opacity:1; transform:none}}
+  @keyframes hudIn{from{opacity:0}to{opacity:1}}
+  /* 窄屏收尾：必须放在所有组件规则之后 —— 同优先级的后写者胜，放在上面会被基础规则盖掉 */
+  @media (max-width:720px){
+    /* 监视框只有 280px 宽，5 行遥测会压住角标和栅格；明细在下面的工位表里 */
+    .monhud .mtel{display:none}
+    .monhud .frm{left:3%; right:3%}
+    .lane{grid-template-columns:80px 1fr 36px; gap:6px}
+  }
+
+  /* ---------- P8c 出片：监视框交还成片（静音循环），装饰让位 ---------- */
+  .monframe[data-result="1"] #pvVid{opacity:1; object-fit:contain; background:#02040a}
+  .monframe[data-result="1"] #srcPlayer{opacity:0; pointer-events:none}
+  /* 看片的时候装饰全撤：网格、准星、画幅框留在画面上一律算"挡住"。
+     选择器要压过各阶段那几条（[data-phase] 那组也是三层），所以带上 .monhud */
+  .monframe[data-result="1"] .monhud .frm,
+  .monframe[data-result="1"] .monhud .mgrid,
+  .monframe[data-result="1"] .monhud .reticle,
+  .monframe[data-result="1"] .monhud .cbox,
+  .monframe[data-result="1"] .monhud .scan,
+  .monframe[data-result="1"] .monhud .cutline{opacity:0}
+  .monframe[data-result="1"] .cnr{border-color:rgba(0,230,118,.85)}
+  /* 框跟着片子长：竖屏片塞进 16:9 的框，左右必然两条大黑边。
+     画面比例写在 --ar 上，宽度按「框高上限 × 比例」收，画面就填满整个框。 */
+  .monframe[data-fit="1"]{
+    aspect-ratio:var(--ar,1.7778);
+    width:min(100%, calc(72vh * var(--ar,1.7778)));
+    margin-left:auto; margin-right:auto;
+  }
+
+  /* ---------- P9 强度开关：calm 只留事件与读数，max 栅格更密 ---------- */
+  body[data-level="calm"] .monhud .frm,
+  body[data-level="calm"] .monhud .wave,
+  body[data-level="calm"] .monhud .cutline{display:none}
+  body[data-level="max"] .monhud .frm.on{opacity:1}
+  body[data-level="max"] .monhud .frm i{border-color:rgba(0,229,255,.16)}
+  /* P9 顶栏两个开关：不复用 .mode（那组按钮带 data-m，会跟模式切换绑在一起） */
+  header .sw{
+    font:600 10px/1 var(--mono); letter-spacing:.12em; text-transform:uppercase;
+    padding:6px 8px; background:rgba(0,229,255,.04); border:1px solid var(--line);
+    color:var(--accent); border-radius:0;
+  }
+  header .sw:hover{border-color:rgba(0,229,255,.62); color:#eafcff}
+  header .sw.off{color:var(--muted); opacity:.55}
+  @media (max-width:620px){ header .sw{padding:5px 6px; font-size:9px} }
+
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{animation:none !important; transition:none !important}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1 title="本机剪片台 · LOCAL CUT"><span class="brand"><span class="nm">本机剪片台</span><span class="sub">LOCAL CUT · 素材不出内网</span></span></h1>
+  <div class="modes">
+    <button class="mode on" data-m="edit">自动剪辑</button>
+    <button class="mode" data-m="convert">格式转换</button>
+    <button class="mode" data-m="key">绿幕抠图</button>
+  </div>
+  <a class="launch" id="editGo" href="/edit" target="_blank" rel="noopener"
+     title="在新标签页打开时间线剪辑台（有作业就直接进这条片子）">时间线剪辑<span class="arw">↗</span></a>
+  <span class="spacer"></span>
+  <span class="hudclock" id="hudClock">--:--:--</span>
+  <span id="status"><span class="dot" id="sdot"></span><span id="stext">空闲</span></span>
+  <button id="cfgBtn" class="sw" title="模型与连接：换本地/线上模型、存 Key、原地重启服务"><span class="lbl">CONF</span> ⚙</button>
+  <button id="sfxBtn" class="sw" title="音效（WebAudio 本地合成，零音频文件）">SFX ON</button>
+  <button id="lvlBtn" class="sw" title="动效强度（点一下换档）">LVL STD</button>
+  <button id="workExit" class="mode" hidden>EXIT ▸ 恢复面板</button>
+</header>
+
+<div id="workBar" hidden>
+  <span class="wk">WORK</span>
+  <span class="wsum" id="workSummary">—</span>
+  <button class="tiny ghost" id="workEdit">改参数</button>
+</div>
+
+<main>
+  <div class="col col-left">
+    <section class="panel">
+      <h2><span class="mod">MOD-01</span><span class="ttl">素材</span><span class="badge" id="vcount" style="margin-left:auto">0 条</span></h2>
+      <div class="files" id="videos"></div>
+      <div class="row">
+        <button id="pickVideo" class="grow">选择视频…</button>
+        <button id="pickLib" class="grow" title="用过的素材都在这儿，不用再一层层翻目录">素材库…</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="uploadVideo" class="grow" title="手机上的视频不在电脑磁盘里，得先传上来">手机上传…</button>
+        <button id="clearVideos" class="ghost">清空</button>
+      </div>
+      <input type="file" id="upFile" accept="video/*" multiple hidden>
+      <p class="hint" id="upHint">手机拍的视频在手机里，电脑的目录里没有——点「手机上传」，从相册里挑一个传过来。<span id="upBar"></span></p>
+      <p class="hint">可多选。顺序即拼接顺序；分辨率不同会自动统一画幅。点 ▶ 在右边监视框里播原片。</p>
+    </section>
+
+    <section class="panel" data-mode="edit">
+      <h2><span class="mod">NL</span><span class="ttl">一句话</span><span class="hint" style="margin:0">说清要什么，自动填表</span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <input type="text" id="nlText" class="grow"
+               placeholder="例如：转成 9:16，字幕用霞鹜文楷，然后自动剪辑">
+        <button id="nlGo">理解一下</button>
+      </div>
+      <div id="nlCard" hidden></div>
+      <p class="hint" style="margin:0">只填表，不替你按「开始剪辑」。认不准的地方会写在卡片里。</p>
+    </section>
+
+    <section class="panel" data-mode="edit">
+      <h2><span class="mod">MOD-02</span><span class="ttl">声音</span><span class="hint" style="margin:0">配乐可选</span></h2>
+      <div class="files" id="musicBox"></div>
+      <div class="row">
+        <button id="pickMusic" class="grow">选择音频 / 视频…</button>
+        <button id="clearMusic" class="ghost">清除</button>
+      </div>
+      <p class="hint">选视频文件会取它的音轨。加了配乐会自动做音量归一和人声避让。</p>
+      <label class="check" style="margin:0 0 6px">
+        <input type="checkbox" id="keepAudio" checked>
+        保留原片声音（人声 + 环境音）
+      </label>
+      <p class="hint" id="audioHint" style="margin:0">素材本身有杂音就取消勾选：成片只留旁白和配乐，原片的声音一点不带。</p>
+    </section>
+
+    <section class="panel" data-mode="edit">
+      <h2><span class="mod">MOD-03</span><span class="ttl">主题与旁白</span></h2>
+      <textarea id="topic" placeholder="一句话说清这条片子讲什么，例如：拖延症的危害，劝人别再拖&#10;留空也能剪，AI 只按通用规则删废话。"></textarea>
+      <p class="hint">主题只影响「哪些废话该删」，不会让模型多删你的观点；素材没人声时，旁白也按它挑重点。</p>
+      <label class="check" style="margin:12px 0 6px">
+        <input type="checkbox" id="autoVoice" checked>
+        自动配旁白（AI 先看画面，再按主题写稿）；关掉原片声音时一定会配
+      </label>
+      <textarea id="script" style="min-height:60px" placeholder="想自己写稿就填这里；留空由 AI 按主题写。素材里本来有人声、又保留原声时不会配音（两个人在讲同一件事）；关掉原片声音则会配。"></textarea>
+    </section>
+
+    <section class="panel" data-mode="edit">
+      <h2><span class="mod">MOD-04</span><span class="ttl">输出</span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">画面比例</span>
+        <select id="ratio" class="grow">
+          <option value="">原样</option>
+          <option value="9:16">9:16 竖屏</option>
+          <option value="16:9">16:9 横屏</option>
+          <option value="1:1">1:1 方形</option>
+          <option value="4:5">4:5 竖版</option>
+          <option value="3:4">3:4 竖版</option>
+          <option value="4:3">4:3 横版</option>
+          <option value="21:9">21:9 宽银幕</option>
+        </select>
+        <select id="fit" class="grow" title="多出来的部分怎么处理">
+          <option value="pad">加边</option>
+          <option value="crop">裁切</option>
+          <option value="blur">模糊边</option>
+        </select>
+        <select id="res" style="width:92px" title="短边像素">
+          <option value="1080">1080</option>
+          <option value="720">720</option>
+        </select>
+      </div>
+      <p class="hint" id="ratioHint" style="margin:0 0 8px">选了比例会让这条片子整条重新编码；裁切会丢掉画面两侧，回不来。</p>
+      <div class="row" style="margin-bottom:10px">
+        <button id="sampleRatio" class="grow" disabled>看三种填充效果</button>
+      </div>
+      <div id="ratioSamples" hidden style="margin-bottom:12px"></div>
+      <div class="row" style="margin-bottom:10px">
+        <input type="text" id="outDir" class="grow" placeholder="默认：第一条素材同级 edit_out" readonly>
+        <button id="pickDir">选择…</button>
+      </div>
+      <label class="check" style="margin-bottom:6px">
+        <input type="checkbox" id="burnSubs" checked>
+        烧字幕进画面（原片已有字幕时建议关掉，否则两层字叠在一起）
+      </label>
+      <p class="hint" id="subsHint" style="margin:0 0 12px"></p>
+      <div class="row" style="margin-bottom:10px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">字幕字体</span>
+        <select id="subFont" class="grow"></select>
+      </div>
+      <label class="check" style="margin-bottom:6px">
+        <input type="checkbox" id="makeCover" checked>
+        做封面，并贴到成片第一帧（抽一帧压标题，平台首帧即封面）
+      </label>
+      <div class="row" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">封面字体</span>
+        <select id="coverFont" class="grow"></select>
+      </div>
+      <div id="fontPrevBox" hidden style="margin-bottom:10px">
+        <img id="fontPrev" alt="字体预览" style="width:100%;display:block;border-radius:8px;border:1px solid var(--line)">
+        <p class="hint" id="fontPrevLabel" style="margin:4px 0 0"></p>
+      </div>
+      <input type="text" id="coverTitle" class="grow" style="margin-bottom:12px"
+             placeholder="封面标题，留空由 AI 写（不超过 10 字）">
+      <label class="check" style="margin:0 0 6px">
+        <input type="checkbox" id="sliceOn">
+        长片切高光：这条长素材自动切成几条能直接发的短视频
+      </label>
+      <div id="sliceOpts" hidden style="margin-bottom:12px">
+        <div class="row" style="margin-bottom:6px">
+          <span style="font-size:12px;color:var(--muted);white-space:nowrap">最多切</span>
+          <input type="text" id="sliceWant" style="width:46px" value="8">
+          <span style="font-size:12px;color:var(--muted);white-space:nowrap">条，每条</span>
+          <input type="text" id="sliceMin" style="width:46px" value="15">
+          <span style="font-size:12px;color:var(--muted);white-space:nowrap">~</span>
+          <input type="text" id="sliceMax" style="width:46px" value="60">
+          <span style="font-size:12px;color:var(--muted);white-space:nowrap">秒</span>
+        </div>
+        <p class="hint" style="margin:0">只用第一条素材，挑完直接渲，不用你再点确认。上面的字幕 / 封面 / 比例设置对这些切片同样生效；比例选「原样」就按原片比例切。</p>
+      </div>
+      <div id="sliceCands" hidden style="margin-bottom:12px"></div>
+      <button id="go" class="primary" style="width:100%; padding:11px" disabled>开始剪辑</button>
+      <div id="formErr"></div>
+    </section>
+
+    <section class="panel" data-mode="convert" hidden>
+      <h2><span class="mod">CONV</span><span class="ttl">格式转换</span><span class="hint" style="margin:0">用上面选的素材</span></h2>
+      <div class="row" style="margin-bottom:10px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">转成</span>
+        <select id="convTarget" class="grow"></select>
+      </div>
+      <p class="hint" style="margin:0 0 10px">能换壳就不重编：换壳只换容器，几秒钟、画质一点不变；只有目标容器装不下原来的编码时才重编。</p>
+      <button id="convGo" class="primary" style="width:100%; padding:11px" disabled>开始转换</button>
+      <div id="convErr"></div>
+      <p class="hint" style="margin:10px 0 0">产物在素材同级的 <code>convert_out/</code>，不进素材库。</p>
+    </section>
+
+    <section class="panel" data-mode="key" hidden>
+      <h2><span class="mod">KEY</span><span class="ttl">绿幕抠图</span><span class="hint" style="margin:0">用上面选的素材</span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">键色</span>
+        <input type="color" id="keyColor" value="#00b140">
+        <button id="keyAuto" class="tiny grow">自动取色</button>
+      </div>
+      <p class="hint" id="keyColorHint" style="margin:0 0 10px">默认影视绿 <code>#00B140</code>。自动取色从画面四角采样，避开中间的主体。</p>
+      <div class="row" style="margin-bottom:6px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap;width:62px">抠多狠</span>
+        <input type="range" id="keySim" min="0.02" max="0.4" step="0.01" value="0.12" class="grow">
+        <span class="hint" id="keySimVal" style="width:32px;text-align:right;margin:0">0.12</span>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap;width:62px">边缘柔和</span>
+        <input type="range" id="keyBlend" min="0" max="0.3" step="0.01" value="0.08" class="grow">
+        <span class="hint" id="keyBlendVal" style="width:32px;text-align:right;margin:0">0.08</span>
+      </div>
+      <p class="hint" style="margin:0 0 8px">边缘还留绿就调大「抠多狠」；主体被啃掉边就调小它、给「边缘柔和」加一点。</p>
+      <label class="check" style="margin:0 0 10px">
+        <input type="checkbox" id="keyDespill" checked>
+        去溢色（绿幕反在人物边缘的那圈绿光）
+      </label>
+      <div class="row" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">输出</span>
+        <select id="keyFmt" class="grow">
+          <option value="mov">MOV · 透明，剪辑软件通用</option>
+          <option value="webm">WebM · 透明，浏览器也能播</option>
+          <option value="mp4">MP4 · 合成到背景</option>
+        </select>
+      </div>
+      <div id="keyBgRow" class="row" style="margin-bottom:10px" hidden>
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">背景</span>
+        <input type="color" id="keyBg" value="#1e3a8a">
+        <input type="text" id="keyBgPath" class="grow" placeholder="或选一张图 / 一段视频">
+        <button id="keyPickBg" class="tiny">选…</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <button id="keyPrev" class="grow" disabled>看一帧效果</button>
+      </div>
+      <div id="keyPrevBox" hidden style="margin-bottom:10px">
+        <img id="keyPrevImg" alt="抠图预览" style="width:100%;max-height:340px;object-fit:contain;display:block;border-radius:8px;
+             border:1px solid var(--line);background:repeating-conic-gradient(#2a3038 0% 25%,#1a1f26 0% 50%) 50%/16px 16px">
+        <p class="hint" style="margin:4px 0 0">灰白格子就是透明的部分——格子在哪儿，哪儿就被抠掉了。</p>
+      </div>
+      <button id="keyGo" class="primary" style="width:100%; padding:11px" disabled>开始抠图</button>
+      <div id="keyErr"></div>
+      <p class="hint" style="margin:10px 0 0">产物在素材同级的 <code>convert_out/</code>。透明片不能直接进自动剪辑（成片只存不透明画面），要垫背景就在这儿合成完再导出。</p>
+    </section>
+  </div>
+
+  <div class="col col-right">
+    <section class="panel mon">
+      <h2><span class="mod">MONITOR</span><span class="ttl">原片监视框</span>
+        <span class="hint" id="srcTime" style="margin-left:auto"></span>
+        <span class="mcmp" id="monCmp" hidden>
+          <button type="button" id="cmpBtn" title="切到原片，跟成片对着看">原片 ▸</button>
+          <button type="button" id="cmpSnd" aria-pressed="true" title="成片声音开关">♪ 声</button>
+          <button type="button" id="cmpPlay" hidden title="成片只播一遍，播完点这里再看">↻ 重播</button>
+        </span>
+      </h2>
+      <div class="monframe" id="monFrame" data-phase="idle">
+        <video id="srcPlayer" controls playsinline preload="metadata" hidden></video>
+        <video id="pvVid" muted playsinline preload="auto"></video>
+        <canvas id="pvCanvas" width="480" height="270" aria-hidden="true"></canvas>
+        <div class="monhud" id="monHud" aria-hidden="true">
+          <i class="cnr tl"></i><i class="cnr tr"></i><i class="cnr bl"></i><i class="cnr br"></i>
+          <div class="mgrid"></div>
+          <div class="reticle"></div>
+          <div class="scan"></div>
+          <div class="cutline"></div>
+          <div class="frm" id="monFrm" aria-hidden="true"></div>
+          <div class="cbox" id="monBox"><span id="monBoxLbl">CANVAS</span></div>
+          <div class="mtop"><span id="monSrc">SRC —/—</span><span id="monTc">00:00:00.0</span><span id="monRec">● STANDBY</span></div>
+          <div class="mtel" id="monTel"></div>
+          <div class="mcap" id="monCap"><span class="ctxt"></span><i class="caret"></i></div>
+          <div class="wave" id="monWave"></div>
+          <div class="msaved" id="monSaved"></div>
+          <div class="mrev" id="monRev"></div>
+        </div>
+      </div>
+      <div class="segwrap">
+        <div class="seghead"><b>SEGMENTS</b><span>AI 拆条</span><span id="segMeta">待开始</span></div>
+        <div class="segstrip" id="segStrip"><div class="seg ghost" style="flex:1">待 AI 拆条</div></div>
+      </div>
+      <div class="lanewrap" id="laneWrap" hidden>
+        <div class="seghead"><b>STAGES</b><span>各工位真实进度</span><span id="lanesMeta">—</span></div>
+        <div class="lanes" id="laneList"></div>
+      </div>
+      <p class="hint" id="srcName" style="margin:0">点左边素材列表里的 ▶，就能在这里播这条原片——先看清素材是什么，比出片后才发现选错文件便宜得多。</p>
+    </section>
+
+    <section class="panel seq" id="seqPanel" data-open="0">
+      <h2 id="seqHd" role="button" tabindex="0" aria-expanded="false" title="点一下展开 / 收起步骤明细">
+        <span class="mod">SEQUENCE</span><span class="ttl">进度</span>
+        <span class="seqmeta" id="seqMeta">待机</span>
+        <span class="hint" id="elapsed" style="margin-left:8px"></span>
+        <span class="chev" aria-hidden="true">▸</span>
+      </h2>
+      <div class="seqbody" id="seqBody">
+        <div class="steps" id="steps"><span class="hint">还没开始。</span></div>
+        <div class="bar"><i id="barFill"></i></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2><span class="mod">TERMINAL</span><span class="ttl">日志</span><span class="hint" style="margin-left:auto">ffmpeg / 模型原话</span></h2>
+      <pre class="log" id="log">等待开始…</pre>
+      <div class="row" style="margin-top:10px">
+        <button id="cancel" class="ghost danger" disabled>取消</button>
+        <button id="openDir" class="ghost" style="margin-left:auto" disabled>打开产物目录</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2><span class="mod">OUTPUT</span><span class="ttl">成品</span></h2>
+      <div class="warn-box" id="degraded" hidden></div>
+      <div class="out" id="out">
+        <p class="hint" style="margin:0">出片后会显示在这里，可直接播放和下载。</p>
+      </div>
+    </section>
+  </div>
+</main>
+<div class="foot">只监听 127.0.0.1，素材和成片都不出本机。</div>
+
+<div class="overlay" id="overlay">
+  <div class="modal">
+    <header class="row" style="border-radius:0">
+      <strong id="modalTitle" class="grow">选择文件</strong>
+      <button class="tiny ghost" id="modalClose">关闭</button>
+    </header>
+    <div class="tabs" id="pickTabs" style="display:none">
+      <button class="tab on" data-tab="fs">浏览磁盘</button>
+      <button class="tab" data-tab="lib">素材库<span class="badge" id="libCount" style="display:none"></span></button>
+    </div>
+    <div class="quick" id="quick"></div>
+    <div class="linkrow" id="linkRow">
+      <input type="text" id="linkInput" class="grow" placeholder="或粘贴抖音 / 小红书 / 视频号分享链接">
+      <button id="linkGo">从链接下载</button>
+    </div>
+    <div class="linkmsg" id="linkMsg"></div>
+    <div class="bread" id="bread"></div>
+    <div class="list" id="list"></div>
+    <div class="libbar" id="libBar" style="display:none">
+      <input type="text" id="libSearch" placeholder="按文件名过滤…">
+      <button class="tiny ghost" id="libRescan" title="把作业目录里用过的素材再收一遍（新加进去的老作业不会自动进库）">重新收录</button>
+    </div>
+    <div class="libview" id="libView" style="display:none">
+      <div class="libgrid" id="libGrid"></div>
+    </div>
+    <footer>
+      <span class="hint grow" id="modalHint"></span>
+      <button id="modalOk" class="primary">确定</button>
+    </footer>
+  </div>
+</div>
+
+<div class="overlay" id="cfgOv">
+  <div class="modal narrow">
+    <header class="row" style="border-radius:0">
+      <strong class="grow">模型与连接</strong>
+      <button class="tiny ghost" id="cfgClose">关闭</button>
+    </header>
+    <div class="cfgbody">
+      <div class="cfgsec first">
+        <h4>用哪个</h4>
+        <div class="tabs" style="padding:0" id="cfgMode">
+          <button class="tab" data-mode="local">本地 Ollama</button>
+          <button class="tab" data-mode="online">线上 API</button>
+        </div>
+        <p class="cfgnote" id="cfgNow">—</p>
+        <label class="check" style="margin-top:9px">
+          <input type="checkbox" id="cfgFallback">
+          本地连不上就改用线上（线上没填 Key 时会直接报错，不静默失败）
+        </label>
+      </div>
+
+      <div class="cfgsec">
+        <h4>本地 Ollama</h4>
+        <div class="cfgrow"><span>接口地址</span>
+          <input type="text" id="cfgLocalBase" spellcheck="false" placeholder="http://192.168.101.222:11434/api/chat"></div>
+        <div class="cfgrow"><span>模型</span>
+          <input type="text" id="cfgLocalModel" list="cfgModelList" spellcheck="false" placeholder="qwen3.5:9b">
+          <button class="tiny ghost" id="cfgProbe" title="问 Ollama 这台机器上装了哪些模型，列进输入框的下拉">列出</button></div>
+        <datalist id="cfgModelList"></datalist>
+        <div class="cfgrow"><span>超时（秒）</span>
+          <input type="text" id="cfgLocalTimeout" placeholder="300"></div>
+      </div>
+
+      <div class="cfgsec">
+        <h4>线上 API（OpenAI 兼容）</h4>
+        <div class="cfgrow"><span>接口地址</span>
+          <input type="text" id="cfgOnlineBase" spellcheck="false" placeholder="https://api.deepseek.com/v1/chat/completions"></div>
+        <div class="cfgrow"><span>模型</span>
+          <input type="text" id="cfgOnlineModel" spellcheck="false" placeholder="deepseek-chat"></div>
+        <div class="cfgrow"><span>API Key</span>
+          <input type="password" id="cfgOnlineKey" autocomplete="off" spellcheck="false" placeholder="留空 = 不用线上"></div>
+        <div class="cfgrow"><span>超时（秒）</span>
+          <input type="text" id="cfgOnlineTimeout" placeholder="180"></div>
+      </div>
+
+      <p class="cfgnote" style="margin-top:12px">
+        保存只改 config.json 的 llm 段，别的一项都不动。改完不用重启——服务每次调用模型都重读这份文件。
+      </p>
+    </div>
+    <footer>
+      <button class="tiny ghost" id="cfgRestart"
+              title="改了代码文件（新版 .py）之后用这个：在原来那个终端窗口里重启，端口和访问码都不变">重启服务</button>
+      <span class="cfgnote grow" id="cfgHint"></span>
+      <button class="ghost" id="cfgTest">测试连接</button>
+      <button class="primary" id="cfgSave">保存</button>
+    </footer>
+  </div>
+</div>
+
+<div class="overlay" id="rsOv">
+  <div class="modal narrow" style="width:min(440px,100%)">
+    <header class="row" style="border-radius:0">
+      <strong class="grow">重启服务</strong>
+    </header>
+    <div class="cfgbody">
+      <p class="cfgnote" id="rsMsg" style="font-size:12.5px;color:var(--text);line-height:1.7"></p>
+    </div>
+    <footer>
+      <span class="cfgnote grow">还在等作业跑完的话先别重启</span>
+      <button class="ghost" id="rsNo">取消</button>
+      <button class="primary" id="rsYes">现在重启</button>
+    </footer>
+  </div>
+</div>
+
+<script>
+const S = {
+  videos: [],
+  music: null,
+  job: null,
+  timer: null,
+  editDir: null,          // 当前作业的作业目录：顶栏「时间线剪辑」拿它直接进那条片子
+  logSeq: null,           // 日志水位（上次收到的 log_seq；null = 还没拉过）
+  logBuf: [],             // 当前作业的日志行（只留最后 LOG_MAX 行）
+  stageSet: new Set(),    // 正在跑的阶段，用来判断"换工位"
+  stage: '',
+  lastPct: null,
+  preview: null,          // 监视框里正在放第几条素材（null = 没有）
+  previewPath: null,      // 已经灌给 <video> 的路径，用来避免重排序时把播放打断
+  picker: { mode: null, cwd: null, sel: new Set() },
+  lastSlice: '',          // 上一单切片作业：刷新后靠它把候选卡和产物摆回来
+  pollFail: 0,            // 连续轮询失败次数（网络抖动不该直接判死刑）
+};
+const $ = (id) => document.getElementById(id);
+const fmtSize = (b) => b > 1e9 ? (b/1e9).toFixed(2)+' GB'
+  : b > 1e6 ? (b/1e6).toFixed(1)+' MB' : Math.round(b/1e3)+' KB';
+
+function api(path, opts = {}) {
+  return fetch(path, {
+    ...opts,
+    headers: { 'X-Req': 'local', 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    return data;
+  });
+}
+
+function renderVideos() {
+  $('vcount').textContent = S.videos.length + ' 条';
+  const box = $('videos');
+  if (!S.videos.length) {
+    box.innerHTML = '<div class="empty">还没有素材。点下面的按钮选择本地视频。</div>';
+  } else {
+    box.innerHTML = S.videos.map((v, i) => `
+      <div class="file${S.preview === i ? ' on' : ''}">
+        <span class="idx">${i + 1}</span>
+        <span class="name" title="${v.path}">${v.name}</span>
+        <span class="sz">${v.size || ''}</span>
+        <button class="tiny ghost" data-play="${i}" title="在下面的监视框里看这条">▶</button>
+        <button class="tiny ghost" data-up="${i}" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button class="tiny ghost" data-down="${i}" ${i === S.videos.length - 1 ? 'disabled' : ''}>↓</button>
+        <button class="tiny ghost danger" data-del="${i}">✕</button>
+      </div>`).join('');
+    box.querySelectorAll('[data-play]').forEach(b => b.onclick = () => {
+      showPreview(+b.dataset.play); renderVideos();
+    });
+    box.querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
+      S.videos.splice(+b.dataset.del, 1); renderVideos();
+    });
+    box.querySelectorAll('[data-up]').forEach(b => b.onclick = () => {
+      const i = +b.dataset.up; [S.videos[i-1], S.videos[i]] = [S.videos[i], S.videos[i-1]]; renderVideos();
+    });
+    box.querySelectorAll('[data-down]').forEach(b => b.onclick = () => {
+      const i = +b.dataset.down; [S.videos[i+1], S.videos[i]] = [S.videos[i], S.videos[i+1]]; renderVideos();
+    });
+  }
+  // 监视框跟着列表走：删光了就清空，原来那条没了就退回第一条
+  if (!S.videos.length) showPreview(null);
+  else if (S.preview == null || S.preview >= S.videos.length) showPreview(0);
+  $('go').disabled = S.videos.length === 0;
+  $('sampleRatio').disabled = S.videos.length === 0;
+  $('convGo').disabled = S.videos.length === 0;
+  keySync();
+  syncOutDir();
+  SESSION.save();          // 素材增删排序都过这里：顺手把现场存下来
+}
+
+/* 监视框：把素材按 Range 喂给 <video>（服务端 /api/media），能播也能拖。
+   选完素材先在这儿看一眼，比出片后才发现「选错文件 / 原片本来就是成品」便宜得多。*/
+function showPreview(i) {
+  const p = $('srcPlayer');
+  const v = (i == null) ? null : S.videos[i];
+  S.preview = v ? i : null;
+  REAL.stop();                 // 手动看原片时让出解码器，两个视频一起播只会互相抢
+  RESULT.stop();               // 成片让位：手动看点的是原片，就别把成片留在框里
+  if (!v) {
+    S.previewPath = null;
+    p.hidden = true;
+    p.removeAttribute('src');
+    p.load();
+    $('srcName').textContent = '点左边素材列表里的 ▶，就能在这里播这条原片。';
+    $('srcTime').textContent = '';
+    $('monSrc').textContent = 'SRC —/—';
+    $('monFrame').classList.remove('has-video');
+    return;
+  }
+  p.hidden = false;
+  if (S.previewPath !== v.path) {
+    S.previewPath = v.path;
+    p.src = '/api/media?path=' + encodeURIComponent(v.path);
+    $('srcTime').textContent = '';
+  }
+  $('srcName').textContent = (i + 1) + ' · ' + v.name;
+  $('srcName').title = v.path;
+  $('monSrc').textContent = 'SRC ' + String(i + 1).padStart(2, '0')
+    + '/' + String(S.videos.length).padStart(2, '0');
+  $('monFrame').classList.add('has-video');
+}
+
+function renderMusic() {
+  const box = $('musicBox');
+  box.innerHTML = S.music
+    ? `<div class="file"><span class="idx">♪</span><span class="name" title="${S.music.path}">${S.music.name}</span>
+       <span class="sz">${S.music.size || ''}</span>
+       <button class="tiny ghost danger" id="mDel">✕</button></div>`
+    : '<div class="empty">不加配乐也能出片。</div>';
+  const b = $('mDel');
+  if (b) b.onclick = () => { S.music = null; renderMusic(); };
+  SESSION.save();
+}
+
+function syncOutDir() {
+  if ($('outDir').dataset.manual) return;
+  if (!S.videos.length) { $('outDir').value = ''; return; }
+  const dir = S.videos[0].path.replace(/[\\/][^\\/]+$/, '');
+  $('outDir').value = dir + '\\edit_out';
+}
+
+/* ---------- 选择器 ---------- */
+async function openPicker(mode, tab) {
+  S.picker = { mode, cwd: null, sel: new Set(), tab: 'fs', start: null };
+  const titles = { video: '选择视频（可多选）', audio: '选择配乐', dir: '选择输出目录',
+                   bg: '选择背景（图片或视频）' };
+  $('modalTitle').textContent = titles[mode];
+  $('modalHint').textContent = mode === 'video' ? '点一下加入，可多选'
+    : (mode === 'bg' ? '图片和视频都能当背景，单选' : '');
+  $('linkRow').style.display = mode === 'dir' ? 'none' : 'flex';
+  $('linkMsg').textContent = '';
+  $('linkMsg').className = 'linkmsg';
+  // 素材库只在选视频时露出来：配乐还是按文件挑，不给两个入口添乱
+  $('pickTabs').style.display = mode === 'video' ? 'flex' : 'none';
+  $('overlay').classList.add('show');
+  const { roots } = await api('/api/roots');
+  $('quick').innerHTML = roots.map(r => `<button class="tiny" data-p="${r.path}">${r.name}</button>`).join('');
+  $('quick').querySelectorAll('[data-p]').forEach(b => b.onclick = () => nav(b.dataset.p));
+  S.picker.start = S.videos.length ? S.videos[0].path.replace(/[\\/][^\\/]+$/, '') : roots[0].path;
+  switchTab(tab === 'lib' && mode === 'video' ? 'lib' : 'fs');
+}
+
+function switchTab(tab) {
+  S.picker.tab = tab;
+  const lib = tab === 'lib';
+  $('pickTabs').querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $('quick').style.display = lib ? 'none' : 'flex';
+  $('linkRow').style.display = (lib || S.picker.mode === 'dir') ? 'none' : 'flex';
+  $('bread').style.display = lib ? 'none' : 'block';
+  $('list').style.display = lib ? 'none' : 'block';
+  $('libBar').style.display = lib ? 'flex' : 'none';
+  $('libView').style.display = lib ? 'block' : 'none';
+  $('modalHint').textContent = S.picker.sel.size ? `已选 ${S.picker.sel.size} 个` : '';
+  if (lib) loadLib();
+  else if (!S.picker.cwd) nav(S.picker.start);
+}
+
+$('pickTabs').querySelectorAll('.tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+
+/* 素材库：读一次缓存到 LIB，搜索/勾选都在本地做——库上百条也不该每敲一个字就打一次接口 */
+const LIB = { items: [] };
+
+async function loadLib() {
+  $('libGrid').innerHTML = '<p class="hint" style="grid-column:1/-1">正在读素材库…</p>';
+  let d;
+  try { d = await api('/api/library?kind=video&limit=200'); }
+  catch (e) {
+    $('libGrid').innerHTML = `<p class="hint" style="grid-column:1/-1">素材库读不出来：${escapeHtml(e.message)}</p>`;
+    return;
+  }
+  LIB.items = d.items || [];
+  const c = $('libCount');
+  if (LIB.items.length) { c.style.display = ''; c.textContent = LIB.items.length; }
+  else c.style.display = 'none';
+  renderLib();
+  if (d.scanned) {
+    $('modalHint').textContent = `库里原来没有记录，已从历史作业收进 ${d.scanned} 条素材`;
+  }
+}
+
+function renderLib() {
+  const q = $('libSearch').value.trim().toLowerCase();
+  if (!LIB.items.length) {
+    $('libGrid').innerHTML = '<p class="hint" style="grid-column:1/-1;line-height:1.8">'
+      + '素材库还是空的。<br>剪过一次片之后，用过的素材会自动出现在这里；'
+      + '也可以先点「浏览磁盘」挑素材，开始剪辑就入库了。</p>';
+    return;
+  }
+  const items = LIB.items.filter(x => !q || x.name.toLowerCase().includes(q));
+  if (!items.length) {
+    $('libGrid').innerHTML = `<p class="hint" style="grid-column:1/-1">没有名字里带「${escapeHtml(q)}」的素材</p>`;
+    return;
+  }
+  $('libGrid').innerHTML = items.map(x => {
+    const sel = S.picker.sel.has(x.path);
+    const sub = x.exists
+      ? [x.dur ? x.dur.toFixed(1) + 's' : '', x.w && x.h ? `${x.w}×${x.h}` : '',
+         x.use_count ? `用过 ${x.use_count} 次` : '还没用过'].filter(Boolean).join(' · ')
+      : '文件已不在原位置';
+    const thumb = x.thumb_url ? `<img src="${x.thumb_url}" alt="" loading="lazy">` : '<span>没有缩略图</span>';
+    return `<div class="libcard${sel ? ' sel' : ''}${x.exists ? '' : ' gone'}"
+        data-path="${escapeHtml(x.path)}" data-exists="${x.exists ? 1 : 0}"
+        title="${escapeHtml(x.path)}">
+      <div class="libthumb">${thumb}</div>
+      <div class="libmeta">
+        <div class="libname">${escapeHtml(x.name)}</div>
+        <div class="libsub${x.exists ? '' : ' bad'}">${escapeHtml(sub)}</div>
+      </div></div>`;
+  }).join('');
+
+  $('libGrid').querySelectorAll('.libthumb img').forEach(img => {
+    img.onerror = () => { img.parentNode.innerHTML = '<span>没有缩略图</span>'; };
+  });
+  $('libGrid').querySelectorAll('.libcard').forEach(card => {
+    const p = card.dataset.path;
+    if (card.dataset.exists === '0') {
+      card.onclick = () => {
+        $('modalHint').textContent = '这条素材的文件不在原位置了：移回来，或用「浏览磁盘」重新选一次';
+      };
+      return;
+    }
+    card.onclick = () => {
+      S.picker.sel.has(p) ? S.picker.sel.delete(p) : S.picker.sel.add(p);
+      card.classList.toggle('sel');
+      $('modalHint').textContent = S.picker.sel.size ? `已选 ${S.picker.sel.size} 个` : '';
+    };
+  });
+}
+
+$('libSearch').oninput = () => { if (S.picker.tab === 'lib') renderLib(); };
+$('libRescan').onclick = async () => {
+  $('modalHint').textContent = '正在收录…';
+  try {
+    const r = await api('/api/library/scan', { method: 'POST', body: '{}' });
+    $('modalHint').textContent = `收录完成：现在库里有 ${r.stats.count} 条，失效 ${r.stats.missing} 条`;
+    await loadLib();
+  } catch (e) { $('modalHint').textContent = '收录失败：' + e.message; }
+};
+
+async function nav(path) {
+  let d;
+  try { d = await api('/api/fs?path=' + encodeURIComponent(path)); }
+  catch (e) { $('modalHint').textContent = e.message; return; }
+  S.picker.cwd = d.cwd;
+  $('bread').textContent = d.cwd;
+  $('bread').title = d.cwd;
+  const rows = [];
+  if (d.parent) rows.push(`<div class="rowitem" data-nav="${d.parent}"><span class="ic">↰</span><span class="nm">上一级</span></div>`);
+  rows.push(...d.dirs.map(x => `<div class="rowitem" data-nav="${x.path}"><span class="ic">▸</span><span class="nm">${x.name}</span></div>`));
+  rows.push(...d.files.map(x => `<div class="rowitem ${S.picker.sel.has(x.path) ? 'sel' : ''}" data-file="${x.path}" data-kind="${x.kind}">
+      <span class="ic">${x.kind === 'audio' ? '♪' : '▣'}</span><span class="nm">${x.name}</span><span class="sz">${x.size}</span></div>`));
+  $('list').innerHTML = rows.join('') || '<p class="hint" style="padding:12px">空目录</p>';
+  $('list').querySelectorAll('[data-nav]').forEach(e => e.onclick = () => nav(e.dataset.nav));
+  $('list').querySelectorAll('[data-file]').forEach(e => {
+    // 每种模式只认自己用得上的文件：选素材时音频也能加（会取它的音轨），
+    // 选背景时只要图片和视频，图片不出现在别处。
+    const ok = S.picker.mode === 'bg' ? ['video', 'image'].includes(e.dataset.kind)
+             : S.picker.mode === 'audio' ? e.dataset.kind === 'audio'
+             : ['video', 'audio'].includes(e.dataset.kind);
+    if (!ok) return;
+    e.onclick = () => {
+      const p = e.dataset.file;
+      if (S.picker.mode === 'video') {
+        S.picker.sel.has(p) ? S.picker.sel.delete(p) : S.picker.sel.add(p);
+        e.classList.toggle('sel');
+      } else {
+        S.picker.sel = new Set([p]);
+        $('list').querySelectorAll('.rowitem').forEach(x => x.classList.remove('sel'));
+        e.classList.add('sel');
+      }
+      $('modalHint').textContent = S.picker.sel.size ? `已选 ${S.picker.sel.size} 个` : '';
+    };
+  });
+}
+
+$('modalOk').onclick = () => {
+  const cwd = S.picker.cwd;
+  if (S.picker.mode === 'dir') {
+    $('outDir').value = cwd; $('outDir').dataset.manual = '1';
+  } else if (S.picker.mode === 'video') {
+    const add = [...S.picker.sel].filter(p => !S.videos.some(v => v.path === p));
+    // 从素材库来的能带出大小；从磁盘选的没有，就留空（原来一直是这样）
+    add.forEach(p => {
+      const hit = LIB.items.find(x => x.path === p);
+      S.videos.push({ path: p, name: p.split(/[\\/]/).pop(),
+                      size: hit && hit.size ? fmtSize(hit.size) : '' });
+    });
+    renderVideos();
+    if (add.length) checkBurned(add[0]);
+  } else if (S.picker.mode === 'audio' && S.picker.sel.size) {
+    const p = [...S.picker.sel][0];
+    S.music = { path: p, name: p.split(/[\\/]/).pop(), size: '' };
+    renderMusic();
+  } else if (S.picker.mode === 'bg' && S.picker.sel.size) {
+    $('keyBgPath').value = [...S.picker.sel][0];
+  }
+  $('overlay').classList.remove('show');
+};
+$('modalClose').onclick = () => $('overlay').classList.remove('show');
+$('overlay').onclick = (e) => { if (e.target === $('overlay')) $('overlay').classList.remove('show'); };
+
+/* ---------- 链接下载 ---------- */
+function linkMsg(text, bad) {
+  $('linkMsg').textContent = text || '';
+  $('linkMsg').className = 'linkmsg' + (bad ? ' bad' : '');
+}
+
+async function waitDownload(id) {
+  // 下载在后台线程跑，这里只轮询；抖音/视频号要先起浏览器，十几秒是正常的
+  for (let i = 0; i < 240; i++) {
+    await new Promise(r => setTimeout(r, 700));
+    const s = await api('/api/download/' + id);
+    if (s.status !== 'running') return s;
+    const tail = (s.logs || []).filter(l => !l.startsWith('$')).pop();
+    linkMsg(`下载中 ${s.elapsed}s · ${tail || '解析中…'}`);
+  }
+  throw new Error('下载超时（超过 160 秒）');
+}
+
+$('linkGo').onclick = async () => {
+  const url = $('linkInput').value.trim();
+  const kind = S.picker.mode === 'audio' ? 'audio' : 'video';
+  if (!url) { linkMsg('先粘贴链接', true); return; }
+  $('linkGo').disabled = true;
+  linkMsg('提交中…');
+  try {
+    const { id } = await api('/api/download', {
+      method: 'POST', body: JSON.stringify({ url, kind }),
+    });
+    const s = await waitDownload(id);
+    if (s.status === 'failed') throw new Error(s.error || '下载失败');
+    const r = s.result;
+    if (kind === 'audio') {
+      S.music = { path: r.path, name: r.name, size: r.size };
+      renderMusic();
+      linkMsg(`已作为配乐：${r.name}（${r.size}）`);
+    } else {
+      if (S.videos.some(v => v.path === r.path)) {
+        linkMsg('这条已经在素材列表里了');
+      } else {
+        S.videos.push({ path: r.path, name: r.name, size: r.size });
+        renderVideos();
+        checkBurned(r.path);
+        linkMsg(`已加入素材：${r.name}（${r.size}）`);
+      }
+    }
+    $('linkInput').value = '';
+  } catch (e) {
+    linkMsg('下载失败：' + e.message, true);
+  } finally {
+    $('linkGo').disabled = false;
+  }
+};
+$('linkInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); $('linkGo').click(); }
+});
+
+/* ---------- 作业 ---------- */
+/* 关掉原片声音之后成片有没有声音，取决于有没有勾自动旁白，两个开关要一起看 */
+function syncAudioHint() {
+  if ($('keepAudio').checked) {
+    $('audioHint').textContent = '素材本身有杂音就取消勾选：成片只留旁白和配乐，原片的声音一点不带。';
+    return;
+  }
+  $('audioHint').textContent = $('autoVoice').checked
+    ? '已关掉原片声音：不转写。短片整条留着，长的按画面挑剪（挑掉没动静的空镜）；会按画面写一段旁白，字幕跟着旁白走。'
+    : '已关掉原片声音，又没勾「自动配旁白」：这条片子会没有声音。';
+}
+$('keepAudio').onchange = syncAudioHint;
+$('autoVoice').onchange = syncAudioHint;
+
+async function checkBurned(path) {
+  $('subsHint').textContent = '正在检查素材是否自带字幕…';
+  try {
+    const d = await api('/api/check?path=' + encodeURIComponent(path));
+    if (d.burned_subs === true) {
+      $('burnSubs').checked = false;
+      $('subsHint').textContent = '画面底部像是有字，已取消烧字幕（否则两层字会叠一起）。要配旁白的话请勾回来，不然只有声音没有字。';
+    } else if (d.burned_subs === false) {
+      $('subsHint').textContent = '没检测到自带字幕，按原设置处理。';
+    } else {
+      $('subsHint').textContent = '没能判断是否自带字幕，按你的勾选处理。';
+    }
+  } catch (e) {
+    $('subsHint').textContent = '字幕检测失败：' + e.message;
+  }
+}
+
+/* ---------- 手机上传 ----------
+   手机上点「选择视频」看到的是**电脑**的磁盘，手机相册根本没出现在里面，
+   所以手机上要能干活，只能先把文件传上来。用 XHR 才有上传进度（fetch 没有），
+   一个大视频传两分钟，没有进度条用户会以为卡死。 */
+function uploadOne(file, i, total) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload?name=' + encodeURIComponent(file.name || '上传.mp4'));
+    xhr.setRequestHeader('X-Req', 'local');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = Math.round(e.loaded / e.total * 100);
+      $('upBar').textContent = `  上传中 ${i}/${total}：${pct}%（${fmtSize(e.loaded)} / ${fmtSize(e.total)}）`;
+    };
+    xhr.onload = () => {
+      let d = {};
+      try { d = JSON.parse(xhr.responseText || '{}'); } catch (_) { d = {}; }
+      if (xhr.status === 200 && d.path) resolve(d);
+      else reject(new Error(d.error || ('HTTP ' + xhr.status)));
+    };
+    xhr.onerror = () => reject(new Error('连接断了（手机和电脑还在同一个 WiFi 下吗？）'));
+    xhr.send(file);
+  });
+}
+
+$('uploadVideo').onclick = () => $('upFile').click();
+
+$('upFile').onchange = async () => {
+  const files = [...$('upFile').files];
+  $('upFile').value = '';                      // 同一个文件能再选一次
+  if (!files.length) return;
+  const ok = [];
+  for (const [i, f] of files.entries()) {
+    $('upBar').textContent = `  上传中 ${i + 1}/${files.length}：0%`;
+    try {
+      const r = await uploadOne(f, i + 1, files.length);
+      ok.push(r);
+    } catch (e) {
+      $('upBar').textContent = `  上传失败：${e.message}`;
+      renderVideos();
+      return;
+    }
+  }
+  for (const r of ok) {
+    if (!S.videos.some(v => v.path === r.path)) S.videos.push({ path: r.path, name: r.name, size: r.size });
+  }
+  renderVideos();
+  $('upBar').textContent = `  已上传 ${ok.length} 个，存在 ${ok[0].path.replace(/[\\/][^\\/]+$/, '')}`;
+  if (ok.length) checkBurned(ok[0].path);
+};
+
+function setStatus(text, on) {
+  $('stext').textContent = text;
+  $('sdot').classList.toggle('on', !!on);
+}
+
+function renderSteps(snap) {
+  if (!snap.steps || !snap.steps.length) return;
+  $('steps').innerHTML = snap.steps.map(s => {
+    const cls = s.status === 'done' ? 'done' : s.status === 'running' ? 'running'
+      : s.status === 'failed' ? 'failed' : s.status === 'skipped' ? 'skipped' : 'pending';
+    const ico = s.status === 'done' ? '✓' : s.status === 'failed' ? '!' : '';
+    const pct = s.status === 'running' && s.pct != null ? Math.round(s.pct) + '%' : '';
+    return `<div class="step ${cls}"><span class="ico">${ico}</span>
+      <span class="lbl">${s.label}</span><span class="pct">${pct}</span></div>`;
+  }).join('');
+  $('barFill').style.width = (snap.pct || 0) + '%';
+  $('elapsed').textContent = snap.elapsed ? snap.elapsed.toFixed(1) + 's' : '';
+  const run = snap.steps.find(s => s.status === 'running');
+  $('seqMeta').textContent = (snap.pct || 0).toFixed(1) + '%'
+    + (run ? ' · ' + run.label : (snap.status === 'done' ? ' · 完成' : ''));
+}
+
+function renderDegraded(snap) {
+  const list = snap.degradations || [];
+  const box = $('degraded');
+  if (!list.length) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = '<b>成片可用，但这几处用了保底做法：</b><ul>'
+    + list.map(d => `<li>${escapeHtml(d.detail)}</li>`).join('') + '</ul>';
+}
+
+function renderOutputs(snap) {
+  if (!snap.outputs || !snap.outputs.length) return;
+  const vid = snap.outputs.find(o => o.name.endsWith('.mp4'));
+  const cover = snap.outputs.find(o => o.name === 'cover.jpg');
+  const others = snap.outputs.filter(o => o !== vid && o !== cover);
+  $('out').innerHTML =
+    (vid ? `<video src="${vid.url}" controls preload="metadata"></video>` : '') +
+    (cover ? `<img class="cover" src="${cover.url}" alt="封面">` : '') +
+    `<div class="actions">
+      ${snap.outputs.map(o => `<a href="${o.url}"${dlAttr(o)}><button>下载 ${o.label}</button></a>`).join('')}
+      ${others.map(o => `<span class="hint">${o.name} · ${o.size}</span>`).join('')}
+    </div>`;
+}
+
+/* 下载用的文件名：后端给 dl（按主题起的名），没有就退回原名。
+   不给 download 属性时浏览器会用 URL 末段，也就是 final.mp4 / 01.mp4 这种通用名。 */
+function dlAttr(o) {
+  return o.dl ? ` download="${escapeHtml(o.dl)}"` : ' download';
+}
+
+/* 日志上限：ffmpeg 一次能刷几千行，DOM 只留最后这么多，超了整块重画一次 */
+const LOG_MAX = 900;
+
+/* 事件总线：界面动效只跟着真实事件走，不再自己匀速循环。
+   作业模式（P7）、帧栅格与决策编排（P8）、音效（P9）今后都挂在这里。 */
+const EVT = {
+  _h: {},
+  on(name, fn) { (this._h[name] = this._h[name] || []).push(fn); return fn; },
+  emit(name, data) {
+    const list = this._h[name];
+    if (!list) return;
+    for (const fn of list) { try { fn(data); } catch (e) { console.error(e); } }
+  },
+};
+
+/* 顶栏「时间线剪辑」指向哪个作业：知道作业目录就带 ?dir= 直接进那条片子的时间线，
+   不知道就进 /edit 的作业列表。新标签打开，这边正在跑的作业和监视框不受影响。 */
+function syncEditGo() {
+  const a = $('editGo');
+  if (a) a.href = S.editDir ? '/edit?dir=' + encodeURIComponent(S.editDir) : '/edit';
+}
+
+/* 每次开新作业都把日志水位与阶段记忆清零，否则会把上一单的日志当成本单的 */
+function beginJob(id, kind) {
+  S.job = id;
+  S.logSeq = null; S.logBuf = []; S.stageSet = new Set(); S.stage = ''; S.lastPct = null;
+  S.editDir = null; syncEditGo();   // 新作业目录要等第一条快照才知道，先别指向上一单
+  EVT.emit('job:start', { id, kind });
+  SESSION.save();                  // 刷新后靠这个 id 接回现场
+}
+
+/* 作业模式：点开始后接管页面（左列表单收成一条指令带），退出只还原布局。
+   三条进出的路：开始剪辑自动进、EXIT/改参数按钮、Esc。任务本身不受影响。 */
+const WORK = {
+  on: false,
+  enter() {
+    if (this.on) return;
+    this.on = true;
+    document.body.dataset.mode = 'work';
+    $('workSummary').textContent = this.summary();
+    $('workBar').hidden = false;
+    $('workExit').hidden = false;
+  },
+  exit() {
+    if (!this.on) return;
+    this.on = false;
+    delete document.body.dataset.mode;
+    $('workBar').hidden = true;
+    $('workExit').hidden = true;
+  },
+  /* 指令带上只放真实值；没填的不写，免得占着位置说假话 */
+  summary() {
+    const n = S.videos.length;
+    const topic = ($('topic').value || '').trim();
+    const bits = [n ? n + ' 条素材' : '无素材'];
+    bits.push(topic ? '主题：' + (topic.length > 18 ? topic.slice(0, 18) + '…' : topic) : '主题：按模型定');
+    bits.push(($('ratio').value || '原样') + ' · ' + ($('res').value || '1080') + 'p');
+    if ($('burnSubs').checked) bits.push('烧字幕');
+    if (!$('keepAudio').checked) bits.push('去原声');
+    return bits.join(' · ');
+  },
+};
+$('workExit').onclick = () => WORK.exit();
+$('workEdit').onclick = () => WORK.exit();
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && WORK.on) WORK.exit();
+});
+EVT.on('job:start', () => WORK.enter());   /* 切片也进：一条龙跑到出片，中途不用人管 */
+EVT.on('job:done', () => WORK.exit());     /* 出片后自动回弹两栏，候选卡就在左栏 */
+EVT.on('job:fail', () => WORK.exit());
+
+/* 日志增量上屏：since 只回新行，正常情况一次只追加几行；跳号才整块重画 */
+function applyLogs(snap) {
+  const el = $('log');
+  const seq = snap.log_seq || 0;
+  const fresh = snap.logs || [];
+  const first = S.logSeq === null;
+  const lost = !first && seq - S.logSeq > fresh.length;   // 服务端只留得住尾部了
+  if (first || lost) {
+    S.logBuf = fresh.slice(-LOG_MAX);
+    el.textContent = S.logBuf.join('\n');
+  } else if (seq > S.logSeq) {
+    for (const line of fresh) {
+      S.logBuf.push(line);
+      el.appendChild(document.createTextNode('\n' + line));
+      EVT.emit('log:line', { line });
+    }
+    if (S.logBuf.length > LOG_MAX) {                      // 砍掉最早的行，DOM 不会无限长
+      S.logBuf = S.logBuf.slice(-LOG_MAX);
+      el.textContent = S.logBuf.join('\n');
+    }
+  } else {
+    S.logSeq = seq;
+    return;                                               // 没有新行就不碰 DOM
+  }
+  S.logSeq = seq;
+  el.scrollTop = el.scrollHeight;
+}
+
+/* 阶段进出 + 进度变化：给界面一个“换工位”的节拍 */
+function emitStages(snap) {
+  const run = (snap.steps || []).filter(s => s.status === 'running');
+  const now = new Set(run.map(s => s.key));
+  for (const s of run) {
+    if (!S.stageSet.has(s.key)) {
+      S.stageSet.add(s.key); S.stage = s.key;
+      EVT.emit('stage:enter', { key: s.key, label: s.label || s.key });
+    }
+  }
+  for (const k of [...S.stageSet]) {
+    if (!now.has(k)) { S.stageSet.delete(k); EVT.emit('stage:exit', { key: k }); }
+  }
+  if (snap.pct !== S.lastPct) {
+    EVT.emit('pct:change', { pct: snap.pct || 0, prev: S.lastPct });
+    S.lastPct = snap.pct || 0;
+  }
+}
+
+function poll() {
+  if (!S.job) return;
+  const q = S.logSeq === null ? '' : ('?since=' + S.logSeq);
+  api('/api/jobs/' + S.job + q).then(snap => {
+    S.pollFail = 0;
+    if (snap.edit_dir && snap.edit_dir !== S.editDir) { S.editDir = snap.edit_dir; syncEditGo(); }
+    renderSteps(snap);
+    OV.sync(snap);
+    renderDegraded(snap);
+    emitStages(snap);
+    applyLogs(snap);
+    NARR.scan();                    // 新日志翻成人话，优先于转写循环上屏
+    if (snap.status === 'done') {
+      setStatus('完成', true);
+      OV.finish(true);
+      EVT.emit('job:done', snap);
+      // 切片是一批产物，不是一条成片：封面图 + 逐条下载，候选也一并留着让人改选
+      if (snap.mode === 'slice') { renderSliceOutputs(snap); renderSlicePicks(snap); }
+      else renderOutputs(snap);
+      RESULT.play(snap);              // 干完活，监视框交还成片（拿不到成片就不硬演）
+      $('cancel').disabled = true;
+      $('go').disabled = S.videos.length === 0;
+      $('convGo').disabled = S.videos.length === 0;
+      $('openDir').disabled = false;
+      keySync();
+      // 切片出片后没有「在跑的作业」了，刷新会接不回来。把这一单记下来，
+      // 下次打开还能改勾选重渲（候选卡是这功能的一半价值）。
+      S.lastSlice = snap.mode === 'slice' ? snap.id : '';
+      S.job = null; clearInterval(S.timer); SESSION.save();
+    } else if (snap.status === 'failed' || snap.status === 'cancelled') {
+      setStatus(snap.status === 'failed' ? '失败' : '已取消', false);
+      OV.finish(false);
+      EVT.emit('job:fail', snap);
+      SEQ.set(true);                       // 出错自动展开：不能把失败藏在折叠里
+      if (snap.error) $('formErr').innerHTML = `<div class="err-box">${escapeHtml(snap.error)}</div>`;
+      $('cancel').disabled = true;
+      $('go').disabled = S.videos.length === 0;
+      $('convGo').disabled = S.videos.length === 0;
+      keySync();
+      S.job = null; clearInterval(S.timer); SESSION.save();
+    } else {
+      $('openDir').disabled = !snap.edit_dir;
+      // 探针一报出时长就把原片放起来：转写是最长的一段（87 分钟素材要 21 分钟），
+      // 以前这段时间监视框一直黑着。切片那条路根本没有 edl.json，更要靠这里起画面。
+      REAL.autoStart(snap.videos);
+    }
+  }).catch(e => {
+    // 网络抖一下不该判死刑：渲染时服务端在跑 ffmpeg，200ms 一次的轮询偶尔会失败。
+    // 一次失败就把 S.job 清掉，页面看起来就是「卡住」不动了——要连着失败十几次
+    // （约 3 秒）才算真的断了。作业本身不受影响，接回来继续轮询就行。
+    if (e && e.name === 'TypeError') {          // fetch 本身失败（不是 HTTP 报错）
+      S.pollFail = (S.pollFail || 0) + 1;
+      if (S.pollFail <= 15 && S.job) return;
+    }
+    setStatus('连接断开', false);
+    clearInterval(S.timer); S.job = null;
+    $('formErr').innerHTML = `<div class="err-box">${escapeHtml(e.message)}</div>`;
+  });
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+$('go').onclick = async () => {
+  SFX.ensure();                 // 必须在这次点击里建上下文：浏览器只认用户手势
+  $('formErr').innerHTML = '';
+  // 上一次作业的黄条不能留着，否则看起来像这一次的告警
+  $('degraded').hidden = true; $('degraded').innerHTML = '';
+  setStatus('准备中', true);
+  $('go').disabled = true;
+  $('cancel').disabled = false;
+  $('log').textContent = '正在创建作业…';
+  try {
+    const sl = $('sliceOn').checked;
+    const body = {
+      videos: sl ? [S.videos[0].path] : S.videos.map(v => v.path),
+      music: sl ? '' : (S.music ? S.music.path : ''),
+      topic: $('topic').value,
+      out_dir: $('outDir').value,
+      burn_subs: $('burnSubs').checked,
+      voiceover: $('autoVoice').checked,
+      mute_source: !$('keepAudio').checked,
+      script: $('script').value,
+      cover: $('makeCover').checked,
+      cover_title: $('coverTitle').value,
+      ratio: $('ratio').value,
+      fit: $('fit').value,
+      res: Number($('res').value) || 1080,
+      sub_font: $('subFont').value,
+      cover_font: $('coverFont').value,
+    };
+    if (sl) {
+      body.mode = 'slice';
+      body.slice_opts = {
+        want: Number($('sliceWant').value) || 8,
+        min_s: Number($('sliceMin').value) || 15,
+        max_s: Number($('sliceMax').value) || 60,
+      };
+      $('sliceCands').hidden = true;      // 上一单的候选不能留着冒充这一单的
+      $('sliceCands').innerHTML = '';
+    }
+    const { id } = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) });
+    beginJob(id, sl ? 'slice' : 'edit');
+    setStatus('运行中', true);
+    OV.start(id); SEQ.set(false);
+    clearInterval(S.timer);
+    S.timer = setInterval(poll, 200);      // 200ms：再慢界面就永远慢半拍
+    poll();
+  } catch (e) {
+    setStatus('失败', false);
+    $('go').disabled = false;
+    $('formErr').innerHTML = `<div class="err-box">${escapeHtml(e.message)}</div>`;
+  }
+};
+
+/* ---------- 长片切高光（P13）：挑完直接渲，候选留着改选重渲 ---------- */
+function sliceUiSync() {
+  const on = $('sliceOn').checked;
+  $('sliceOpts').hidden = !on;
+  $('go').textContent = on ? '开始切片' : '开始剪辑';
+}
+$('sliceOn').onchange = () => { sliceUiSync(); SESSION.save(); };
+
+function fmtTc(s) {
+  const m = Math.floor(s / 60);
+  const r = Math.round(s % 60);
+  return m + ':' + String(r).padStart(2, '0');
+}
+
+/* 一条产物：每条一张封面 + 片子/字幕/封面三个下载。卡片可点，点了就在监视框里单独放。 */
+function renderSliceOutputs(snap) {
+  const outs = snap.outputs || [];
+  if (!outs.length) return;
+  $('out').innerHTML =
+    `<p class="hint" style="margin:0 0 8px">已经切成 ${outs.length} 条，每条都带字幕和封面。点哪条就在上面的监视框里单独放。</p>`
+    + outs.map(o => `
+      <div class="slicecard" data-url="${o.url}" data-name="${escapeHtml(o.label)}" data-size="${o.size}">
+        ${o.cover ? `<img class="slicethumb" src="${o.cover}" alt="">` : ''}
+        <div class="candbody">
+          <div class="candtitle">${escapeHtml(o.label)}</div>
+          <div class="candmeta">${o.size} · ${o.name}</div>
+          <div class="actions">
+            <button class="playclip">▶ 播放</button>
+            <a href="${o.url}"${dlAttr(o)}><button>下载片子</button></a>
+            ${o.srt ? `<a href="${o.srt}" download="${escapeHtml(o.srt_dl || '')}"><button>下载字幕</button></a>` : ''}
+            ${o.cover ? `<a href="${o.cover}" download="${escapeHtml(o.cover_dl || '')}"><button>下载封面</button></a>` : ''}
+          </div>
+        </div>
+      </div>`).join('');
+
+  $('out').querySelectorAll('.slicecard').forEach(card => {
+    card.onclick = (ev) => {
+      if (ev.target.closest('a')) return;       // 下载链各走各的，别拦
+      playClip(card);
+    };
+  });
+}
+
+/* 点卡片 = 在监视框里放这条。监视框在右栏顶上，产物在底下，
+   不滚上去的话点了像没反应——所以要带一下滚动。 */
+function playClip(card) {
+  if (!RESULT.show(card.dataset.url, card.dataset.name, card.dataset.size)) return;
+  const f = $('monFrame');
+  if (f && f.getBoundingClientRect().top < 0) f.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+/* 监视框里放着哪条，产物卡就高亮哪条——点第二条时第一条要退掉 */
+function markClipPlaying(url) {
+  $('out').querySelectorAll('.slicecard').forEach(c => {
+    c.classList.toggle('on', !!c.dataset.url && c.dataset.url === url);
+  });
+}
+
+/* 候选卡：出片之后才出现。勾着的是这一轮渲了的，可以改。 */
+function renderSlicePicks(snap) {
+  const box = $('sliceCands');
+  const cands = snap.candidates || [];
+  const doneIds = new Set(snap.chosen || []);
+  box.hidden = false;
+  if (!cands.length) {
+    box.innerHTML = '<p class="hint" style="margin:0">没挑到符合时长的片段。把时长放宽一点，或者换一条素材。</p>';
+    return;
+  }
+  box.innerHTML =
+    `<p class="hint" style="margin:0 0 8px">这 ${doneIds.size} 条已经渲好了。想换哪条就改勾选再点下面：只渲勾中的；取消勾选不会删掉已经出的片子。</p>`
+    + cands.map(c => `
+      <label class="cand">
+        <input type="checkbox" data-cid="${c.id}" ${doneIds.has(c.id) ? 'checked' : ''}>
+        <div class="candbody">
+          <div class="candtitle">${escapeHtml(c.title)}</div>
+          <div class="candmeta">${fmtTc(c.start)} – ${fmtTc(c.end)} · ${c.dur} 秒 · 推荐 ${c.score}</div>
+          <div class="candreason">${escapeHtml(c.reason || '')}</div>
+        </div>
+      </label>`).join('')
+    + '<button id="sliceRender" class="primary" style="width:100%;margin-top:10px;padding:11px" disabled>渲染选中的</button>';
+
+  const btn = $('sliceRender');
+  const picked = () => [...box.querySelectorAll('input[data-cid]:checked')].map(x => Number(x.dataset.cid));
+  const sync = () => {
+    const n = picked().length;
+    btn.textContent = `渲染选中的 ${n} 条`;
+    btn.disabled = n === 0;
+  };
+  box.querySelectorAll('input[data-cid]').forEach(x => { x.onchange = sync; });
+  sync();
+
+  btn.onclick = async () => {
+    const ids = picked();
+    if (!ids.length) return;
+    $('formErr').innerHTML = '';
+    btn.disabled = true;
+    try {
+      await api('/api/jobs/' + snap.id + '/slice/render', {
+        method: 'POST', body: JSON.stringify({ ids }),
+      });
+      // 作业 done 过一次，S.job 那时被清了。这里手动接回去：不动日志水位、
+      // 不重画步骤表，看起来就是同一条作业又动起来了（不重新进 WORK 模式，
+      // 候选卡和产物都得留在眼前）。
+      S.job = snap.id;
+      setStatus('渲染中', true);
+      SEQ.set(false);
+      $('cancel').disabled = false;
+      $('go').disabled = true;
+      clearInterval(S.timer);
+      S.timer = setInterval(poll, 300);
+      poll();
+    } catch (e) {
+      btn.disabled = false;
+      $('formErr').innerHTML = `<div class="err-box">${escapeHtml(e.message)}</div>`;
+    }
+  };
+}
+
+$('cancel').onclick = () => { if (S.job) api('/api/jobs/' + S.job + '/cancel', { method: 'POST', body: '{}' }); };
+$('openDir').onclick = () => {
+  const dir = $('outDir').value;
+  if (dir) api('/api/reveal', { method: 'POST', body: JSON.stringify({ path: dir }) }).catch(() => {});
+};
+
+$('pickVideo').onclick = () => openPicker('video');
+$('pickLib').onclick = () => openPicker('video', 'lib');
+$('pickMusic').onclick = () => openPicker('audio');
+$('pickDir').onclick = () => openPicker('dir');
+$('clearVideos').onclick = () => { S.videos = []; renderVideos(); };
+$('clearMusic').onclick = () => { S.music = null; renderMusic(); };
+
+// 监视框读出色儿来才显示时长：素材选错（比如选了成片）这种事一眼就能看出来
+$('srcPlayer').addEventListener('loadedmetadata', () => {
+  const d = $('srcPlayer').duration;
+  $('srcTime').textContent = isFinite(d) ? '时长 ' + d.toFixed(1) + 's' : '';
+});
+$('srcPlayer').addEventListener('error', () => {
+  $('srcTime').textContent = S.previewPath ? '这条浏览器放不了（编码不认识），换个播放器看' : '';
+});
+
+/* 恢复上次输出目录偏好 */
+const savedOut = localStorage.getItem('vu.out');
+if (savedOut) { $('outDir').value = savedOut; $('outDir').dataset.manual = '1'; }
+$('outDir').addEventListener('change', () => localStorage.setItem('vu.out', $('outDir').value));
+$('topic').addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') $('go').click();
+});
+
+/* 画幅对比（P11）：转之前先看清三种填充的差别——裁切丢的内容回不来。 */
+const FIT_LABEL = { pad: '加边', crop: '裁切', blur: '模糊边' };
+
+$('sampleRatio').onclick = async () => {
+  const v = S.videos[0];
+  if (!v) return;
+  // 没选比例时按 9:16 预览，顺手把下拉也设上，避免「看的是竖屏、出的是原样」
+  if (!$('ratio').value) $('ratio').value = '9:16';
+  $('sampleRatio').disabled = true;
+  try {
+    const d = await api(`/api/ratio/samples?file=${encodeURIComponent(v.path)}`
+      + `&ratio=${encodeURIComponent($('ratio').value)}&res=${$('res').value}`);
+    $('ratioSamples').hidden = false;
+    $('ratioSamples').innerHTML = '<div style="display:flex;gap:8px">'
+      + Object.entries(d.urls).map(([k, u]) => `<figure style="flex:1;min-width:0;margin:0;text-align:center">
+           <img src="${u}" alt="${FIT_LABEL[k]}" style="width:100%;display:block;border-radius:6px;border:1px solid var(--line)">
+           <figcaption class="hint" style="margin:4px 0 0">${FIT_LABEL[k]}</figcaption>
+         </figure>`).join('')
+      + `</div><p class="hint" style="margin:6px 0 0">目标 ${d.size[0]}×${d.size[1]}，三张是同一帧。</p>`;
+  } catch (e) {
+    $('formErr').innerHTML = `<div class="err-box">${escapeHtml(e.message)}</div>`;
+  } finally {
+    $('sampleRatio').disabled = false;
+  }
+};
+
+/* 字体（P11）：下拉里只有一个名字，用户判断不了长什么样，选完就渲一行示例。 */
+const FONTS = [];       // 字体清单缓存：方案卡要把 name 翻成「霞鹜文楷」给人看
+async function loadFonts() {
+  try {
+    const d = await api('/api/fonts');
+    FONTS.length = 0;
+    FONTS.push(...(d.items || []));
+    const opts = FONTS.map(f =>
+      `<option value="${escapeHtml(f.name)}">${escapeHtml(f.label)}`
+      + `${f.source === 'bundled' ? ' · 自带' : ''}</option>`).join('');
+    $('subFont').innerHTML = '<option value="">默认（微软雅黑）</option>' + opts;
+    $('coverFont').innerHTML = '<option value="">默认（雅黑粗）</option>' + opts;
+  } catch (e) { /* 列表拿不到不影响出片，按默认字体走 */ }
+}
+
+function showFontPreview(which) {
+  const name = (which === 'cover' ? $('coverFont') : $('subFont')).value;
+  if (!name) { $('fontPrevBox').hidden = true; return; }
+  $('fontPrev').src = `/api/font/preview?f=${encodeURIComponent(name)}`
+    + `&t=${encodeURIComponent('永字八法 字幕样式 Aa 123')}`;
+  $('fontPrevLabel').textContent = (which === 'cover' ? '封面' : '字幕') + '字体预览';
+  $('fontPrevBox').hidden = false;
+}
+
+$('subFont').onchange = () => showFontPreview('sub');
+$('coverFont').onchange = () => showFontPreview('cover');
+
+/* 模式切换（P11）：出片和转格式是两条路，混在一页上容易点错。 */
+const CONV = {
+  video: [["mp4", "MP4 · 最通用"], ["mov", "MOV · 剪辑软件"], ["mkv", "MKV · 什么都装得下"],
+          ["webm", "WebM · 网页"], ["avi", "AVI · 老设备"], ["flv", "FLV · 老平台"],
+          ["ts", "TS · 转播"]],
+  audio: [["mp3", "MP3"], ["m4a", "M4A · AAC"], ["wav", "WAV · 无损"],
+          ["flac", "FLAC · 无损压缩"], ["ogg", "OGG · Opus"]],
+};
+
+function setMode(m) {
+  document.querySelectorAll('[data-mode]').forEach(el => { el.hidden = el.dataset.mode !== m; });
+  document.querySelectorAll('.mode').forEach(b => b.classList.toggle('on', b.dataset.m === m));
+}
+
+document.querySelectorAll('.mode').forEach(b => { b.onclick = () => setMode(b.dataset.m); });
+// 支持 ?m=convert / ?m=key 直接进对应模式（刷新后停在原地，不用每次点一下）
+const M0 = new URLSearchParams(location.search).get('m');
+if (M0 === 'convert' || M0 === 'key') setMode(M0);
+
+$('convTarget').innerHTML =
+  '<optgroup label="视频">'
+  + CONV.video.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')
+  + '</optgroup><optgroup label="只导出声音">'
+  + CONV.audio.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')
+  + '</optgroup>';
+
+$('convGo').onclick = async () => {
+  $('convErr').innerHTML = '';
+  if (!S.videos.length) return;
+  const target = $('convTarget').value;
+  const audioOnly = CONV.audio.some(([k]) => k === target);
+  $('convGo').disabled = true;
+  $('degraded').hidden = true; $('degraded').innerHTML = '';
+  setStatus('准备中', true);
+  $('cancel').disabled = false;
+  $('log').textContent = '正在创建转换任务…';
+  try {
+    const { id } = await api('/api/tools/convert', {
+      method: 'POST',
+      body: JSON.stringify({ files: S.videos.map(v => v.path), target, audio_only: audioOnly }),
+    });
+    beginJob(id, 'convert');
+    setStatus('转换中', true);
+    OV.start(id); SEQ.set(false);
+    clearInterval(S.timer);
+    S.timer = setInterval(poll, 200);
+    poll();
+  } catch (e) {
+    setStatus('失败', false);
+    $('convGo').disabled = false;
+    $('convErr').innerHTML = `<div class="err-box">${escapeHtml(e.message)}</div>`;
+  }
+};
+
+/* ---------- 一句话入口（P11-5）
+   解析在后端做（纯函数，不建任务）；这里只负责「回填表单」和「把理解成什么摆出来」。
+   回填前存一份快照，给「还原成填之前」用——填错了不用一个个下拉改回去。 */
+let NL_SNAP = null;
+
+function fontLabel(name) {
+  const f = FONTS.find(x => x.name === name);
+  return f ? (f.label || name) : name;
+}
+
+function applyNl(f) {
+  const snap = {
+    ratio: $('ratio').value, fit: $('fit').value, res: $('res').value,
+    sub: $('subFont').value, cover: $('coverFont').value, conv: $('convTarget').value,
+  };
+  if (f.ratio) $('ratio').value = f.ratio;
+  if (f.fit) $('fit').value = f.fit;
+  if (f.res) $('res').value = String(f.res);
+  if (f.sub_font) $('subFont').value = f.sub_font;
+  if (f.cover_font) $('coverFont').value = f.cover_font;
+  if (f.format) $('convTarget').value = f.format;
+  return snap;
+}
+
+function nlUndo() {
+  const s = NL_SNAP;
+  if (!s) return;
+  $('ratio').value = s.ratio; $('fit').value = s.fit; $('res').value = s.res;
+  $('subFont').value = s.sub; $('coverFont').value = s.cover; $('convTarget').value = s.conv;
+  NL_SNAP = null;
+  $('nlCard').innerHTML = '<div class="nl-say">已还原成填之前的设置。</div>';
+}
+
+function nlActText(a) {
+  switch (a.field) {
+    case 'ratio': return `画面比例 → <b>${escapeHtml(a.value)}</b>`;
+    case 'fit': return `多出来的画面 → <b>${FIT_LABEL[a.value] || escapeHtml(a.value)}</b>`;
+    case 'res': return `清晰度 → <b>${escapeHtml(String(a.value))}</b>（短边像素）`;
+    case 'sub_font': return `字幕字体 → <b>${escapeHtml(fontLabel(a.value))}</b>`;
+    case 'cover_font': return `封面字体 → <b>${escapeHtml(fontLabel(a.value))}</b>`;
+    case 'format': return `转成 <b>${escapeHtml(String(a.value).toUpperCase())}</b>`;
+    case 'auto_edit': return '最后自动剪辑出片';
+    default: return '';
+  }
+}
+
+function renderNlCard(d, filled) {
+  const box = $('nlCard');
+  if (d.error) {
+    box.innerHTML = `<div class="nl-bad"><b>这句话用不了</b>${escapeHtml(d.error)}</div>`;
+    box.hidden = false;
+    return;
+  }
+  const parts = [];
+  if (d.say) parts.push(`<div class="nl-say">${escapeHtml(d.say)}</div>`);
+
+  const acts = (d.actions || []).map(nlActText).filter(Boolean);
+  if (acts.length) parts.push(`<ul class="nl-acts">${acts.map(x => `<li>${x}</li>`).join('')}</ul>`);
+
+  if (d.conflict) {
+    parts.push(`<div class="nl-ask"><b>这两件事不能一起做</b>${escapeHtml(d.conflict)}</div>`);
+  }
+  if ((d.rejected || []).length) {
+    parts.push(`<div class="nl-bad"><b>说了，但做不到</b><ul>`
+      + d.rejected.map(x => `<li>${escapeHtml(x)}</li>`).join('') + '</ul></div>');
+  }
+  if ((d.ask || []).length) {
+    parts.push(`<div class="nl-ask"><b>还需要确认</b><ul>`
+      + d.ask.map(x => `<li>${escapeHtml(x)}</li>`).join('') + '</ul></div>');
+  }
+  if (!d.model) {
+    parts.push('<div class="nl-ask"><b>AI 没连上</b>只按规则认出了上面这些；'
+      + '说得更具体一点，或者直接手动改下拉。</div>');
+  }
+  if (filled) {
+    parts.push('<div class="row" style="margin-top:2px"><button id="nlUndo" class="tiny">'
+      + '还原成填之前</button><span class="hint" style="margin:0">已填进下面的表单，可以接着改。</span></div>');
+  }
+  box.innerHTML = parts.join('');
+  box.hidden = !parts.length;
+  const u = $('nlUndo');
+  if (u) u.onclick = nlUndo;
+}
+
+$('nlGo').onclick = async () => {
+  const text = $('nlText').value.trim();
+  $('nlCard').innerHTML = ''; $('nlCard').hidden = true;
+  if (!text) { $('nlText').focus(); return; }
+  $('nlGo').disabled = true;
+  try {
+    const d = await api('/api/nl', { method: 'POST', body: JSON.stringify({ text }) });
+    const f = d.fields || {};
+    const has = !!d.ok && Object.values(f).some(v => v !== '' && v !== false);
+    NL_SNAP = has ? applyNl(f) : null;
+    renderNlCard(d, has);
+    // 只说了容器格式（没提比例/字体/出片）才跳去转换页；两件事都说了就留在原地看卡片
+    if (has && f.format && !f.ratio && !f.sub_font && !f.cover_font) setMode('convert');
+    else if (has) setMode('edit');
+  } catch (e) {
+    renderNlCard({ error: e.message });
+  } finally {
+    $('nlGo').disabled = false;
+  }
+};
+$('nlText').onkeydown = (e) => { if (e.key === 'Enter') $('nlGo').click(); };
+
+/* ---------- 绿幕抠图（P11-4）
+   预览和出片走的是同一个 filter_chain()，所以预览帧抠成什么样，导出的就是什么样。 */
+const KEY = { color: '' };
+
+function keyOpts() {
+  const fmt = $('keyFmt').value;
+  const path = $('keyBgPath').value.trim();
+  return {
+    format: fmt,
+    // 只有合成模式才带背景。透明模式若传了背景，后端会按要求改成 mp4——
+    // 用户选了 MOV 却拿到 mp4，算我们的错，索性在这儿就不传。
+    bg: fmt === 'mp4' ? (path || $('keyBg').value) : '',
+    color: KEY.color || '',
+    similarity: +$('keySim').value,
+    blend: +$('keyBlend').value,
+    despill: $('keyDespill').checked,
+  };
+}
+
+function keySync() {
+  $('keyBgRow').hidden = $('keyFmt').value !== 'mp4';
+  $('keySimVal').textContent = (+$('keySim').value).toFixed(2);
+  $('keyBlendVal').textContent = (+$('keyBlend').value).toFixed(2);
+  $('keyPrev').disabled = !S.videos.length;
+  $('keyGo').disabled = !S.videos.length;
+}
+
+$('keyFmt').onchange = keySync;
+$('keySim').oninput = keySync;
+$('keyBlend').oninput = keySync;
+$('keyColor').oninput = () => { KEY.color = $('keyColor').value.toUpperCase(); };
+$('keyPickBg').onclick = () => openPicker('bg');
+
+$('keyAuto').onclick = async () => {
+  if (!S.videos.length) return;
+  $('keyAuto').disabled = true;
+  $('keyColorHint').textContent = '正在从画面四角取色…';
+  try {
+    const d = await api('/api/key/sample?file=' + encodeURIComponent(S.videos[0].path) + '&t=0');
+    KEY.color = d.color;
+    $('keyColor').value = d.color.toLowerCase();
+    $('keyColorHint').innerHTML = `取到 <code>${escapeHtml(d.color)}</code>。不准就点左边色块自己挑。`;
+  } catch (e) {
+    $('keyColorHint').textContent = '取色失败：' + e.message;
+  } finally { $('keyAuto').disabled = false; }
+};
+
+$('keyPrevImg').onerror = () => {
+  $('keyPrevBox').hidden = true;
+  $('keyErr').innerHTML = '<div class="err-box">预览出不来，多半是素材路径或键色不对。</div>';
+};
+
+$('keyPrev').onclick = () => {
+  if (!S.videos.length) return;
+  const o = keyOpts();
+  const q = new URLSearchParams({
+    file: S.videos[0].path, t: '0', color: o.color,
+    sim: String(o.similarity), blend: String(o.blend),
+    despill: o.despill ? '1' : '0', _: String(Date.now()),
+  });
+  $('keyErr').innerHTML = '';
+  $('keyPrevBox').hidden = false;
+  $('keyPrevImg').src = '/api/key/preview?' + q;
+};
+
+$('keyGo').onclick = async () => {
+  $('keyErr').innerHTML = '';
+  if (!S.videos.length) return;
+  $('keyGo').disabled = true;
+  $('degraded').hidden = true; $('degraded').innerHTML = '';
+  setStatus('准备中', true);
+  $('cancel').disabled = false;
+  $('log').textContent = '正在创建抠图任务…';
+  try {
+    const { id } = await api('/api/tools/key', {
+      method: 'POST',
+      body: JSON.stringify({ files: [S.videos[0].path], opts: keyOpts() }),
+    });
+    beginJob(id, 'key');
+    setStatus('抠图中', true);
+    OV.start(id); SEQ.set(false);
+    clearInterval(S.timer);
+    S.timer = setInterval(poll, 200);
+    poll();
+  } catch (e) {
+    setStatus('失败', false);
+    $('keyGo').disabled = false;
+    $('keyErr').innerHTML = `<div class="err-box">${escapeHtml(e.message)}</div>`;
+  }
+};
+
+/* ================= 科幻工作台：视觉层 =================
+   只读：作业快照（/api/jobs/<id>）、作业目录里现成的 edl.json 和 transcripts。
+   不写作业、不改状态、不编数字——拿不到就显示"读不到"。
+   出片逻辑一行没动，这一层整块删掉页面也照常出片。 */
+const OV = {
+  job: null, phase: '', chars: 0, lines: [], li: 0, t: 0,
+  typer: null, pump: null, segAsked: false, trAsked: false, boxShown: false,
+
+  set(phase) {
+    if (!phase || this.phase === phase) return;
+    this.phase = phase;
+    $('monFrame').dataset.phase = phase;
+    $('monRec').textContent = ({
+      prepare: '● PROBING', merge: '● ASSEMBLING', keep: '● KEEPING',
+      transcribe: '● LISTENING',
+      plan: '● DECIDING', voice: '● SYNTH', render: '● RENDERING',
+      cover: '● COVERING', audit: '● AUDITING', done: '● LOCKED', fail: '● FAULT',
+    })[phase] || '● ONLINE';
+    $('monWave').classList.toggle('on', phase === 'transcribe');
+    this.capFor(phase);
+  },
+
+  /* 字幕条：真文本来了逐字上屏；没来就写"识别中"，不编台词 */
+  cap(text, speed) {
+    clearInterval(this.typer);
+    const box = $('monCap');
+    const t = box.querySelector('.ctxt');
+    if (!text) { box.classList.remove('on'); t.textContent = ''; return; }
+    box.classList.add('on');
+    if (!speed) { t.textContent = text; return; }
+    let i = 0;
+    t.textContent = '';
+    this.typer = setInterval(() => {
+      i += 1;
+      t.textContent = text.slice(0, i);
+      this.chars += 1;
+      if (i >= text.length) clearInterval(this.typer);
+    }, speed);
+  },
+
+  /* 说人话：日志翻译（NARR）走这里。先掐掉转写的循环，把这句话说完再还给它 */
+  say(text) {
+    clearTimeout(this.pump);
+    this.cap(text, 42);
+  },
+
+  capFor(phase) {
+    if (phase === 'transcribe' && !this.lines.length) return this.cap('识别中 · 人声轨', 0);
+    if (phase === 'plan' && !this.lines.length) return this.cap('AI 正在判断删减', 0);
+    /* done / fail 不在这里清：留给 finish 收尾——完成时那句"好了"要多留两秒，
+       失败时由 finish 换成中断说明，抢着清会把两句话都吞掉 */
+    if (phase === 'render' || phase === 'cover' || phase === 'audit') return this.cap('');
+  },
+
+  feed(lines) {
+    this.lines = lines.slice(0, 40);
+    this.li = 0;
+    clearTimeout(this.pump);
+    this.next();
+  },
+
+  next() {
+    /* 出片/失败之后再来的字幕（转写接口晚到）不能继续打在完成态上 */
+    if (this.phase === 'done' || this.phase === 'fail') return;
+    if (!this.lines.length) return;
+    /* 空行跳过。最多转一圈就收手：早先写成 return this.next()，
+       一旦 lines 里全是空串（或 feed 传错格式）就会自己调自己到爆栈 */
+    for (let guard = 0; guard <= this.lines.length; guard++) {
+      if (this.li >= this.lines.length) this.li = 0;      // 循环播，让"还在干活"不断线
+      const L = this.lines[this.li++];
+      const text = String((L && L.text) || '').slice(0, 40);
+      if (!text) continue;
+      this.cap(text, 55);
+      this.pump = setTimeout(() => this.next(), Math.max(1300, text.length * 55 + 800));
+      return;
+    }
+  },
+
+  async loadTr() {
+    if (this.trAsked || !this.job) return;
+    this.trAsked = true;
+    try {
+      const d = await api('/api/jobs/' + this.job + '/transcript');
+      const lines = (d.lines || []).filter(x => x && x.text);
+      if (lines.length) {
+        /* 覆盖秒数 = 最后一句的结束时间 ÷ 总时长，是转写真的读到哪儿了 */
+        const end = lines.reduce((m, x) => Math.max(m, +x.end || 0), 0);
+        if (GRID.dur > 0 && end > 0) this.cov = Math.min(1, end / GRID.dur);
+        this.feed(lines);
+      }
+      if (d.chars) this.chars = d.chars;
+    } catch (_) { /* 拿不到就保持"识别中"，不编假字幕 */ }
+  },
+
+  async loadEdl() {
+    if (this.segAsked || !this.job) return;
+    this.edlTries = (this.edlTries || 0) + 1;
+    try {
+      const r = await fetch('/api/jobs/' + this.job + '/file/edl.json',
+        { headers: { 'X-Req': 'local' } });
+      if (!r.ok) throw new Error('no edl');
+      const edl = await r.json();
+      this.segAsked = true;          // 只有真拿到才封口：中途读到半个文件还能再试
+      this.drawSegs(edl);
+    } catch (_) {
+      /* edl 是 plan.py 写到一半时也可能读不全。连试几次都拿不到才认输——
+         静音路的 edl 出得更早，一次失败就封口会让整条作业没有拆条带 */
+      if (this.edlTries >= 6) { this.segAsked = true; this.drawSegs(null); }
+    }
+  },
+
+  drawSegs(edl) {
+    const strip = $('segStrip');
+    const segs = edl && Array.isArray(edl.segments) ? edl.segments : null;
+    const total = (edl && +edl.duration) || 0;
+    if (!segs || !segs.length || !(total > 0)) {
+      strip.innerHTML = '<div class="seg ghost" style="flex:1">EDL 读不到 · 以成片为准</div>';
+      $('segMeta').textContent = '读不到拆条数据';
+      return;
+    }
+    if (Math.abs(GRID.dur - total) > 0.5) GRID.build(total);   // edl 的总时长是权威值
+    let prev = 0, dropped = 0, kept = 0, i = 0;
+    const out = [];
+    const gaps = [];
+    const keptSegs = [];
+    const add = (gap, w, label, title) => {
+      out.push(`<div class="seg${gap ? ' gap' : ''}" style="flex:${w.toFixed(3)};`
+        + `animation-delay:${i * 35}ms" title="${title}">${label}</div>`);
+      i += 1;
+    };
+    segs.slice(0, 90).forEach((s) => {
+      const a = Math.max(0, Math.min(total, +s.start || 0));
+      const b = Math.max(a, Math.min(total, +s.end || 0));
+      if (a - prev > 0.08) {
+        dropped += a - prev;
+        gaps.push([prev, a]);
+        add(true, a - prev, '✕', '删掉 ' + (a - prev).toFixed(1) + 's');
+      }
+      if (b - a > 0.02) {
+        kept += 1;
+        keptSegs.push([a, b]);
+        add(false, b - a, String(kept).padStart(2, '0'),
+            a.toFixed(1) + '–' + b.toFixed(1) + 's');
+      }
+      prev = Math.max(prev, b);
+    });
+    if (total - prev > 0.08) {
+      dropped += total - prev;
+      gaps.push([prev, total]);
+      add(true, total - prev, '✕', '删掉 ' + (total - prev).toFixed(1) + 's');
+    }
+    strip.innerHTML = out.join('');
+    $('segMeta').textContent = `已拆 ${kept} 段 · 删掉 ${dropped.toFixed(1)}s`;
+    if (this.phase === 'done') this.telMap();
+    GRID.markDead(gaps);
+    CUE.fire(i, dropped);          // 决策那一拍：打印 → 红闪 → SAVED → 静止 200ms
+    REAL.begin(keptSegs);          // 条带演完再抽帧、再逐段跳播，别抢节奏
+  },
+
+  /* 统一画幅：把目标比例的框画出来（选了什么比例就长什么样） */
+  mergeBox() {
+    if (this.boxShown) return;
+    this.boxShown = true;
+    const r = ($('ratio').value || '16:9').split(':').map(Number);
+    const ar = (r.length === 2 && r[0] > 0 && r[1] > 0) ? r[0] / r[1] : 16 / 9;
+    const box = $('monBox');
+    box.style.aspectRatio = String(ar);
+    box.style.width = Math.min(92, Math.max(26, (ar / (16 / 9)) * 92)) + '%';
+    box.style.opacity = '1';
+    $('monBoxLbl').textContent = $('ratio').value ? 'TARGET ' + $('ratio').value : 'CANVAS 原样';
+    /* 演完就撤：这个框只是告诉人「待会儿按这个比例装」，缩放动画走完还挂在画面上
+       就是一块挡着原片的脏东西。以前它一直亮到出片，用户看到的就是"特效不散" */
+    clearTimeout(this.boxTimer);
+    this.boxTimer = setTimeout(() => { box.style.opacity = '0'; }, 1500);
+  },
+
+  setTc(sec) {
+    const s = Math.max(0, +sec || 0);
+    this.t = s;
+    const p = (n) => String(n).padStart(2, '0');
+    $('monTc').textContent = `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:`
+      + `${p(Math.floor(s) % 60)}.${Math.floor(s * 10) % 10}`;
+  },
+
+  start(id) {
+    this.job = id; this.phase = '';
+    this.chars = 0; this.lines = []; this.li = 0; this.cov = null;
+    this.segAsked = false; this.trAsked = false; this.boxShown = false; this.edlTries = 0;
+    clearInterval(this.typer); clearTimeout(this.pump);
+    NARR.reset();                    // 上一单的旁白清干净，别把上一句接着说
+    clearTimeout(this.boxTimer);      // 上一单画幅框的收摊定时器不能落到这一单头上
+    $('monBox').style.opacity = '0';
+    $('monTel').innerHTML = '';
+    $('monTc').textContent = '00:00:00.0';
+    $('segStrip').innerHTML = '<div class="seg ghost" style="flex:1">等待 AI 拆条…</div>';
+    $('segMeta').textContent = '待开始';
+    GRID.reset(); LANES.reset(); CUE.reset(); REAL.reset(); RESULT.stop();
+    /* 作业一开就把手动预览的播放器收掉：它的控制条会横在字幕和读数上 */
+    const sp = $('srcPlayer');
+    if (sp && !sp.hidden) {
+      try { sp.pause(); } catch (_) {}
+      sp.hidden = true; S.preview = null; S.previewPath = null;
+    }
+    const frame = $('monFrame');
+    frame.dataset.enter = '1';
+    setTimeout(() => { delete frame.dataset.enter; }, 900);
+    this.set('prepare');
+    SWARM.start();                   // 多光标跟着作业一起上，收场由 finish 负责
+  },
+
+  finish(ok) {
+    clearInterval(this.typer); clearTimeout(this.pump);
+    this.lines = [];
+    delete $('monFrame').dataset.enter;
+    REAL.stop();                     // 出片/失败都不留下后台解码空转
+    if (ok) {
+      /* 把最后那句"好了，成片在这儿了"留两秒半再让位给画面 */
+      setTimeout(() => { if (RESULT.on) this.cap(''); }, 2600);
+      GRID.paint(1, '已出片');
+      /* 最后一帧的读数要跟"完成"一致：此刻步骤都结束了，STAGE 不再是某个工位 */
+      $('monTel').innerHTML =
+        `<div><b>STAGE</b><span>完成</span></div>`
+        + `<div><b>PCT</b><span>100.0%</span></div>`
+        + `<div><b>MAP</b><span>${GRID.n ? '已出片' : '无时长'}</span></div>`
+        + `<div><b>T+</b><span>${this.t.toFixed(0)}s</span></div>`
+        + `<div><b>CHAR</b><span>${this.chars}</span></div>`;
+    }
+    this.set(ok ? 'done' : 'fail');
+    SWARM.finish(ok);                // 成功只留成品光标，失败整块撤场
+    if (!ok) this.cap('管线中断 · 详情见 TERMINAL', 0);
+    this.job = null;
+  },
+
+  /* 只补 MAP 一格：edl 比“完成”晚到时，让读数跟上已经建好的栅格 */
+  telMap() {
+    const cells = $('monTel').querySelectorAll('div');
+    const map = cells[2];
+    if (map) map.querySelector('span').textContent = GRID.n ? '已出片' : '无时长';
+  },
+
+  sync(snap) {
+    const steps = snap.steps || [];
+    const run = steps.find(s => s.status === 'running');
+    const trS = steps.find(s => s.key === 'transcribe');
+    const planS = steps.find(s => s.key === 'plan');
+    const keepS = steps.find(s => s.key === 'keep');
+    let phase = run ? run.key : '';
+    if (!phase) {
+      const fin = steps.filter(s => s.status === 'done' || s.status === 'skipped');
+      phase = fin.length ? fin[fin.length - 1].key : 'prepare';
+    }
+    // 转格式 / 抠图这两条路没有上面的阶段名，统一按"渲染进度"演
+    if (!['prepare', 'merge', 'keep', 'transcribe', 'plan', 'voice', 'render', 'cover', 'audit'].includes(phase)) {
+      phase = 'render';
+    }
+    this.set(phase);
+
+    const t = snap.elapsed ? +snap.elapsed : 0;
+    this.setTc(t);
+
+    /* 帧栅格：总时长从探针日志来，点亮比例只认两样真东西——
+       当前工位自己的 pct，或转写已经覆盖到的秒数。都没有就不点亮，标"无进度可读"。
+       准备/拼接阶段日志是逐条打出来的，总时长会一路变大，这时要跟着重建。 */
+    const dTotal = GRID.durFromLogs(S.logBuf);
+    if (dTotal > GRID.dur + 0.5) GRID.build(dTotal);
+    let frac = 0, why = '无进度可读';
+    if (this.phase === 'done') { frac = 1; why = '已出片'; }
+    else if (run && run.pct != null) { frac = run.pct / 100; why = '工位 ' + Math.round(run.pct) + '%'; }
+    else if (this.cov != null) { frac = this.cov; why = '转写覆盖 ' + Math.round(this.cov * 100) + '%'; }
+    GRID.paint(frac, why);
+
+    $('monTel').innerHTML =
+      `<div><b>STAGE</b><span>${escapeHtml(run ? run.label : (this.phase === 'done' ? '完成' : '待命'))}</span></div>`
+      + `<div><b>PCT</b><span>${(snap.pct || 0).toFixed(1)}%</span></div>`
+      + `<div><b>MAP</b><span>${escapeHtml(GRID.n ? why : '无时长')}</span></div>`
+      + `<div><b>T+</b><span>${t.toFixed(0)}s</span></div>`
+      + `<div><b>CHAR</b><span>${this.chars}</span></div>`;
+
+    if (trS && trS.status === 'done') this.loadTr();
+    if ((planS && planS.status === 'done') || (keepS && keepS.status === 'done')) this.loadEdl();
+    if (phase === 'merge') this.mergeBox();
+
+    LANES.sync(steps);
+    SWARM.sync(snap);                // 快照交给多光标：没数据的锚点它自己会不生成
+  },
+};
+
+/* ================= P8：帧栅格 / 工位表 / 决策编排 =================
+   三块都只吃现成数据：prepare 阶段打的那行探针日志给总时长、transcript 给覆盖秒数、
+   工位百分比来自步骤自己的 pct、删除缝来自 edl.json。读不到就写"无进度可读"。 */
+const GRID = {
+  n: 0, dur: 0, lit: -1, cells: [], label: '', dead: new Set(),
+
+  /* 总时长不额外请求：流水线 prepare 阶段会打「名字 1920x1080 30fps 58.4s 音频=有」 */
+  durFromLogs(buf) {
+    let sum = 0;
+    for (const line of buf) {
+      const m = /\s\d+x\d+\s+\d+fps\s+([\d.]+)s\b/.exec(line || '');
+      if (m) sum += parseFloat(m[1]) || 0;
+    }
+    return sum;
+  },
+
+  build(total) {
+    const el = $('monFrm');
+    this.dur = total;
+    this.n = total > 0 ? Math.min(160, Math.max(12, Math.round(total))) : 0;
+    this.lit = -1;
+    if (!this.n) { el.innerHTML = ''; el.classList.remove('on'); return; }
+    /* 列数：优先挑能整除的，最后一行不留豁口——格子数始终等于秒数，一个不多一个不少 */
+    /* 强度只改列数（格子数不变，仍是真秒数）：max 更密，calm 保持默认但由 CSS 藏掉 */
+    const dens = (document.body.dataset.level === 'max') ? 1.35 : 1;
+    const cap = dens > 1 ? 34 : 26;
+    const want = Math.max(10, Math.min(cap, Math.round(Math.sqrt(this.n * 3.2) * dens)));
+    let cols = want;
+    for (let c = want - 2; c <= want + 2; c++) {
+      if (c > 0 && this.n % c === 0) { cols = c; break; }
+    }
+    el.style.setProperty('--cols', String(cols));
+    el.innerHTML = '<i></i>'.repeat(this.n);
+    this.cells = [...el.children];
+    el.classList.add('on');
+    /* 换强度重建时，已经划掉的删除格要补回去：这些格子来自 edl，不该因为换档就消失 */
+    for (const i of this.dead) if (i < this.n) this.cells[i].classList.add('dead');
+  },
+
+  /* 换强度只改列数：重建后把已点亮的进度补回去，数据不变 */
+  rebuild() {
+    if (!this.n) return;
+    const frac = this.lit / this.n;
+    this.build(this.dur);
+    this.paint(frac, this.label);
+  },
+
+  /* frac 只接受真值：某工位的 pct/100，或已转写覆盖的秒数/总时长 */
+  paint(frac, label) {
+    if (!this.n) return;
+    const k = Math.max(0, Math.min(this.n, Math.round((frac || 0) * this.n)));
+    if (k > this.lit) for (let i = Math.max(0, this.lit); i < k; i++) this.cells[i].classList.add('on');
+    else if (k < this.lit) for (let i = Math.max(0, k); i < this.lit; i++) this.cells[i].classList.remove('on');
+    this.lit = k;
+    this.label = label || '';
+  },
+
+  /* 判删的段：按 edl 的删除缝把对应秒数的格子划掉 */
+  markDead(ranges) {
+    if (!this.n || !this.dur) return;
+    for (const [a, b] of ranges) {
+      const i0 = Math.floor(a / this.dur * this.n);
+      const i1 = Math.ceil(b / this.dur * this.n);
+      for (let i = Math.max(0, i0); i < Math.min(this.n, i1); i++) {
+        this.cells[i].classList.add('dead');
+        this.dead.add(i);
+      }
+    }
+  },
+
+  reset() {
+    const el = $('monFrm');
+    el.classList.remove('on');
+    el.innerHTML = ''; this.cells = []; this.n = 0; this.dur = 0; this.lit = -1; this.label = '';
+    this.dead.clear();
+  },
+};
+
+const LANES = {
+  keys: '',
+  /* 一条泳道 = 流水线里一个真实步骤。管线本身是串行的，所以标题写"工位"而不是"并行" */
+  sync(steps) {
+    if (!steps.length) return;
+    const list = $('laneList');
+    $('laneWrap').hidden = false;
+    const keys = steps.map(s => s.key).join(',');
+    if (keys !== this.keys) {
+      this.keys = keys;
+      list.innerHTML = steps.map(s => `<div class="lane" data-st="pending">`
+        + `<span class="lk">${escapeHtml(String(s.key).toUpperCase())}</span>`
+        + `<span class="lb"><i></i></span><span class="lv">—</span></div>`).join('');
+    }
+    let running = 0;
+    steps.forEach((s, i) => {
+      const row = list.children[i];
+      if (!row) return;
+      const st = s.status || 'pending';
+      if (row.dataset.st !== st) row.dataset.st = st;
+      if (st === 'running') running += 1;
+      const done = st === 'done' || st === 'skipped';
+      const pct = s.pct == null ? null : +s.pct;
+      row.querySelector('.lb i').style.transform =
+        'scaleX(' + (done ? 1 : pct == null ? 0 : Math.max(0, Math.min(1, pct / 100))) + ')';
+      row.querySelector('.lv').textContent = st === 'done' ? 'DONE'
+        : st === 'skipped' ? 'SKIP' : pct == null ? '—' : Math.round(pct) + '%';
+    });
+    $('lanesMeta').textContent = running ? running + ' 个在跑' : (steps.every(s => s.status === 'done') ? '全部完成' : '—');
+  },
+  reset() {
+    this.keys = '';
+    $('laneWrap').hidden = true;
+    $('laneList').innerHTML = '';
+    $('lanesMeta').textContent = '—';
+  },
+};
+
+/* 决策那一拍：条带打印 → 删除缝红闪 → SAVED 滚上去 → 全体静止 200ms */
+const CUE = {
+  fire(blocks, dropped) {
+    $('segStrip').classList.add('cue');
+    if (dropped > 0) this.roll(dropped);
+    const hold = Math.min(1100, 80 + blocks * 40);
+    setTimeout(() => {
+      const hud = $('monHud');
+      hud.classList.add('freeze');
+      setTimeout(() => {
+        hud.classList.remove('freeze');
+        $('segStrip').classList.remove('cue');
+      }, 200);
+    }, hold);
+  },
+  roll(sec) {
+    const el = $('monSaved');
+    const done = 'SAVED ' + sec.toFixed(1) + 's';
+    el.classList.add('on');
+    let t0 = null, stop = false;
+    const step = (ts) => {
+      if (stop) return;
+      if (t0 === null) t0 = ts;
+      const k = Math.min(1, (ts - t0) / 320);
+      el.textContent = 'SAVED ' + (sec * k).toFixed(1) + 's';
+      if (k < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    /* 后台标签页或掉帧时 rAF 会被拖住，读数不能停在半路、更不能回退：到点落终值并停链 */
+    setTimeout(() => { stop = true; el.textContent = done; }, 500);
+  },
+  reset() {
+    $('segStrip').classList.remove('cue');
+    $('monSaved').classList.remove('on');
+    $('monSaved').textContent = '';
+  },
+};
+
+/* ================= P8b：监视框里的真画面 =================
+   一个 <video> 一次解码 + 一张小画布，全部在前端：
+   L1 原片低透明度垫底 / L2 环形帧缓冲拼贴 / L3 每段抽真帧做缩略图 / L4 按 edl 逐段跳播。
+   素材对不上（刷新后 S.videos 是空的、或文件名对不上探针日志）就整块不启动，退回抽象栅格——
+   宁可没有画面，也不放错素材。 */
+const REAL = {
+  on: true, off: true, vid: null, cv: null, ctx: null, ring: [], n: 0, gen: 0,
+  srcs: [], total: 0, pi: 0, cur: '', ri: 0, wt: null,
+
+  boot() {
+    if (this.vid) return true;
+    this.vid = $('pvVid'); this.cv = $('pvCanvas');
+    if (!this.vid || !this.cv) return false;
+    this.ctx = this.cv.getContext('2d');
+    this.ring = Array.from({ length: 6 }, () => {
+      const c = document.createElement('canvas');
+      c.width = 160; c.height = 90; return c;
+    });
+    return true;
+  },
+
+  /* 探针日志里每行「名字 1920x1080 30fps 58.4s」既给时长也给顺序，
+     按文件名和素材对齐，对不上就丢掉。paths 是作业快照里的素材路径：
+     刷新页面 / 另开标签页接回作业时，本地列表可能还是空的，靠它补齐。 */
+  collect(paths) {
+    const list = (Array.isArray(paths) && paths.length)
+      ? paths.filter(p => typeof p === 'string' && p)
+      : S.videos.map(v => v.path);
+    const byName = new Map(list.map(p => [String(p).split(/[\\/]/).pop(), p]));
+    const out = [];
+    let cum = 0;
+    for (const line of S.logBuf) {
+      const m = /^(.+?)\s+\d+x\d+\s+\d+fps\s+([\d.]+)s\b/.exec(line || '');
+      if (!m) continue;
+      const name = m[1].trim();
+      const path = byName.get(name);
+      const dur = parseFloat(m[2]) || 0;
+      if (!path || !(dur > 0) || out.some(s => s.name === name)) continue;
+      out.push({ name, path, dur, from: cum });
+      cum += dur;
+    }
+    this.srcs = out; this.total = cum;
+    return out.length;
+  },
+
+  /* 成片时间轴 → 具体某条素材里的本地时间 */
+  map(t) {
+    for (let i = this.srcs.length - 1; i >= 0; i--) {
+      const s = this.srcs[i];
+      if (t >= s.from - 0.05) return { s, t: Math.max(0, Math.min(s.dur - 0.05, t - s.from)) };
+    }
+    return null;
+  },
+
+  load(path) {
+    const v = this.vid;
+    /* 停掉之后任何迟到的抽帧/跳播都不许再改 src：成片正在这个 <video> 里放 */
+    if (this.off) return Promise.resolve();
+    if (this.cur === path && v.readyState >= 2) return Promise.resolve();
+    this.cur = path;
+    v.src = '/api/media?path=' + encodeURIComponent(path);
+    return new Promise((res) => {
+      const ok = () => { v.removeEventListener('loadeddata', ok); v.removeEventListener('error', bad); res(); };
+      const bad = () => { v.removeEventListener('loadeddata', ok); v.removeEventListener('error', bad); res(); };
+      v.addEventListener('loadeddata', ok);
+      v.addEventListener('error', bad);
+      try { v.load(); } catch (_) {}
+      setTimeout(res, 4000);          // 加载不出来也不卡住后面的步骤
+    });
+  },
+
+  seek(path, t) {
+    return this.load(path).then(() => new Promise((res) => {
+      const v = this.vid;
+      if (v.readyState < 2) return res(false);
+      const at = () => Math.abs(v.currentTime - t) <= 0.12;
+      if (at()) return res(true);
+      let done = false;
+      const fin = (good) => {
+        if (done) return;
+        done = true;
+        clearInterval(poll);
+        v.removeEventListener('seeked', onSeek);
+        /* 让解码器把这一帧画出来再交差，否则截到的是上一帧 */
+        requestAnimationFrame(() => res(good));
+        setTimeout(() => res(good), 80);
+      };
+      const onSeek = () => fin(true);
+      v.addEventListener('seeked', onSeek);
+      /* 有些环境下 seeked 不触发，所以以播放头真的到点为准 */
+      const poll = setInterval(() => { if (at()) fin(true); }, 50);
+      try { v.currentTime = t; } catch (_) { fin(false); }
+      setTimeout(() => fin(false), 2500);
+    }));
+  },
+
+  /* L3：每段取中点抽一帧贴到拆条块上 */
+  async thumbs(segs) {
+    const blocks = [...$('segStrip').querySelectorAll('.seg:not(.gap):not(.ghost)')];
+    const gen = this.gen;
+    /* 抽帧要真的去 seek，段落越多越慢；封顶 12 段，剩下的块留抽象色，不硬拖 */
+    let ok = 0;
+    for (let i = 0; i < segs.length && i < blocks.length && i < 12; i++) {
+      if (gen !== this.gen) return ok;          // 期间换了作业，立刻收手
+      const m = this.map((segs[i][0] + segs[i][1]) / 2);
+      if (!m) continue;
+      if (!(await this.seek(m.s.path, m.t))) continue;
+      const v = this.vid;
+      if (!v.videoWidth) continue;
+      const c = blocks[i]._cv || (blocks[i]._cv = document.createElement('canvas'));
+      c.width = 96; c.height = 54;
+      c.getContext('2d').drawImage(v, 0, 0, 96, 54);
+      blocks[i].style.backgroundImage = 'url(' + c.toDataURL('image/jpeg', 0.6) + ')';
+      blocks[i].classList.add('thumb');
+      ok += 1;
+    }
+    return ok;
+  },
+
+  /* P10：原片加速循环播，一直播到出片那一刻（OV.finish 会调 stop）。
+     以前是「按 edl 逐段跳播、一轮演完即停」：素材 24 秒、8 段，十来秒后监视框就空了，
+     而作业还要跑几分钟——这才是"只有几帧"的真正原因。
+     现在把原片当监控画面：所有素材按顺序循环，倍速按总时长算，作业期一律静音。 */
+  rate() {
+    return Math.max(2, Math.min(8, +(this.total / 120).toFixed(1)));
+  },
+
+  /* P10：SWARM 的画面光标要的是"现在看到的是成片里的第几秒"。只读，不推算 */
+  head() {
+    const v = this.vid;
+    if (!v || !this.srcs.length || RESULT.on) return null;
+    const s = this.srcs[this.pi % this.srcs.length];
+    if (!s) return null;
+    return Math.max(0, Math.min(this.total, s.from + (v.currentTime || 0)));
+  },
+
+  run() {
+    if (!this.on || !this.boot() || !this.srcs.length) return;
+    if (RESULT.on) return;
+    /* 作业接管监视框时，手动预览的播放器要让出：两个视频一起解码只会互相抢，
+       而且它的控制条会横在字幕和读数上 */
+    const sp = $('srcPlayer');
+    if (sp && !sp.hidden) {
+      try { sp.pause(); } catch (_) {}
+      sp.hidden = true;
+      S.preview = null; S.previewPath = null;
+    }
+    $('monRev').classList.add('on');
+    SFX.duck();                       // 真画面要出声，音效让到 40%
+    this.pi = 0;
+    this._fed = false;
+    const v = this.vid;
+    /* 多条素材依次循环；只有一条时交给 loop，避免每次回到开头都重新加载吃一次黑帧 */
+    if (v) {
+      v.onended = () => {
+        if (this.off || RESULT.on || this.srcs.length < 2) return;
+        this.pi += 1;
+        this.playLoop();
+      };
+    }
+    this.playLoop();
+  },
+
+  playLoop() {
+    if (this.off || RESULT.on || !this.srcs.length) return;
+    const v = this.vid;
+    const s = this.srcs[this.pi % this.srcs.length];
+    /* 不走 load()：它等的是 loadeddata，而只设 src 不播的时候某些环境根本不拉流。
+       这里直接用 play() 驱动加载，读不读得出来另由 watch() 兜底。 */
+    if (this.cur !== s.path) {
+      this.cur = s.path;
+      v.src = '/api/media?path=' + encodeURIComponent(s.path);
+    } else if (v.ended) {
+      try { v.currentTime = 0; } catch (_) {}
+    }
+    v.loop = this.srcs.length < 2;
+    v.muted = true;                            // 加速后的原声是变调的尖叫，作业期不出声
+    $('monFrame').dataset.real = '1';
+    $('monRev').textContent = 'SRC ' + String((this.pi % this.srcs.length) + 1).padStart(2, '0')
+      + '/' + String(this.srcs.length).padStart(2, '0')
+      + ' · ×' + this.rate().toFixed(1) + ' 循环';
+    this._fed = false;
+    v.play().then(() => {
+      if (this.off || RESULT.on) return;
+      /* 倍速放在开播之后设：src 刚赋值就改 playbackRate 会把加载打断（headless 里直播不出来） */
+      try { v.playbackRate = this.rate(); } catch (_) {}
+      this._fed = false;
+      this.compose();
+    }).catch(() => {});
+    /* 3 秒还读不出画面（编码不支持 / 文件被移走）就退场，不装样子 */
+    clearTimeout(this.wt);
+    this.wt = setTimeout(() => {
+      if (this.off || RESULT.on) return;
+      if (!(v.readyState >= 2 && v.videoWidth)) this.stop();
+    }, 3000);
+  },
+
+  /* L2：环形帧缓冲。每帧抽一张 160x90 小图，再把最近 6 帧错位拼回画布 */
+  compose() {
+    const v = this.vid;
+    if (!v || this._fed) return;
+    this._fed = true;
+    const go = () => {
+      if (this.off || RESULT.on || v.paused) { this._fed = false; return; }
+      this.draw();
+      if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(go);
+      else requestAnimationFrame(go);
+    };
+    go();
+  },
+
+  draw() {
+    const v = this.vid, cv = this.cv, ctx = this.ctx;
+    if (!v || v.readyState < 2 || !v.videoWidth) return;
+    this.n += 1;
+    /* 每 5 帧才存一格，环里 6 格之间真隔着时间（约 1.5 秒），拼起来才是不同时刻的画面；
+       每帧都存的话六格几乎同一张图，看起来就是重影 */
+    if (this.n % 5 === 1) {
+      this.ring[this.ri % this.ring.length].getContext('2d').drawImage(v, 0, 0, 160, 90);
+      this.ri += 1;
+    }
+    if (!this.ri) return;
+    const cols = 4, rows = 3, w = cv.width / cols, h = cv.height / rows;
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    for (let i = 0; i < cols * rows; i++) {
+      const src = this.ring[(i + this.ri) % this.ring.length];
+      const shift = ((i * 37) % 22) - 11;
+      ctx.drawImage(src, 0, 0, 160, 90, (i % cols) * w + shift, ((i / cols) | 0) * h, w + 14, h);
+    }
+  },
+
+  stop() {
+    clearTimeout(this.wt);
+    this.off = true; this.gen += 1;      // 还在 await 里的抽帧也在这一拍作废
+    this._fed = false;
+    if (this.vid) {
+      try { this.vid.pause(); this.vid.onended = null; this.vid.playbackRate = 1; } catch (_) {}
+    }
+    delete $('monFrame').dataset.real;
+    if (!RESULT.on) $('monRev').classList.remove('on');   // 成片读数归 RESULT 管，别被顺手抹掉
+    SFX.duck();
+  },
+
+  reset() {
+    this.stop();
+    this.gen += 1;
+    this.srcs = []; this.total = 0; this.n = 0; this.cur = ''; this.pi = 0;
+    if (this.vid) {
+      try { this.vid.removeAttribute('src'); this.vid.load(); } catch (_) {}
+    }
+    $('segStrip').querySelectorAll('.seg').forEach((b) => {
+      b.style.backgroundImage = ''; b.classList.remove('thumb');
+    });
+  },
+
+  /* 有素材才开始；抽完帧再开演，否则跳播会把抽帧打断。
+     素材读不出来（编码浏览器不支持、文件被移走）就整块不启动 */
+  begin(segs) {
+    if (!this.on || !this.boot() || !segs.length) return;
+    if (RESULT.on) return;            // 成片已经接管监视框：edl 晚到也不许再抢回来
+    this.off = false;                 // 先开闸再抽帧：抽帧本身也要 load
+    if (!this.srcs.length && !this.collect()) return;   // autoStart 已经按快照里的路径收过了
+    this.thumbs(segs).then(() => {
+      if (this.off) return;                       // 抽帧还没完就出片了：不许再抢回监视框
+      /* 不拿 videoWidth 当闸门：抽帧一个没成（条带还是空壳）时它一直是 0，
+         原片就永远不播——现在交给 playLoop 自己加载、自己判断读不读得出来 */
+      this.run();
+    });
+  },
+
+  /* 不等 edl 的先手：探针日志里已经有每条素材的时长，够拼出完整时间轴了，
+     就按「原片全段」先播。两条路都要这一下——
+     ① 自动剪辑：edl 要等 plan 跑完才落盘，转写那几分钟原本是黑屏；
+     ② 长片切片：这条根本不出整条成片，作业目录里没有 edl.json，以前从头黑到尾。 */
+  autoStart(paths) {
+    if (!this.on || !this.off || RESULT.on) return false;   // 已经在播 / 成片接管了
+    if (!this.boot() || !this.collect(paths)) return false;
+    this.begin(this.srcs.map(s => [s.from, s.from + s.dur]));
+    return true;
+  },
+};
+
+/* ================= P8c / P10：出片后监视框交还成片，能出声、能跟原片对比 =================
+   AI 干完活，舞台就该交给结果——不是退回"可以预览原片"的待机态。
+   成片带声音循环；右下角两个键：在原片/成片之间切着对比、开关声音。
+   拿不到 mp4 就不动，绝不放错文件。 */
+const RESULT = {
+  on: false, prevHint: '', src: '', pos: 0, snd: true, cmp: 'res',
+  name: '', what: '',          // 监视框里这条叫什么（切片是"这条切片"，整片是"成片"）
+
+  /* 出声优先：先按有声播；被浏览器自动播放策略拦下就退回静音播 + 明确提示，不静默失败 */
+  audio() {
+    const v = $('pvVid');
+    if (!v) return;
+    v.volume = 0.8;
+    v.muted = !this.snd;
+    if (v.muted) { v.play().catch(() => {}); return; }
+    v.play().catch(() => {
+      if (!this.on) return;          // 已经退出成片态了：别用"被拦"提示盖掉还原的文案
+      v.muted = true;
+      v.play().catch(() => {});
+      $('srcName').textContent = '成片已出。浏览器拦了自动出声——点标题行右侧的「♪ 声」自己打开。';
+    });
+  },
+
+  play(snap) {
+    const out = (snap.outputs || []).find(o => /\.mp4$/i.test(o.name || ''));
+    if (!out) return false;
+    return this.show(out.url, out.name, out.size);
+  },
+
+  /* 一条片子交给监视框。整片和切片走同一条路：点哪条放哪条，
+     不另开弹窗——播放器、音量、重播、全屏都是这一套现成的。 */
+  show(url, name, size) {
+    if (!url || !REAL.boot()) return false;
+    const v = $('pvVid'), f = $('monFrame');
+    if (!v || !f) return false;
+    if (!this.on) this.prevHint = $('srcName').textContent;
+    this.on = true;
+    this.src = url; this.pos = 0; this.cmp = 'res';
+    // 说人话：切片是一条条，成片是一条，别把两条都叫成"成片"
+    this.name = name || '';
+    this.what = /\/slices\//.test(url) ? '这条切片' : '成片';
+    REAL.cur = '';                     // pvVid 换了内容，REAL 的缓存判断不能再认旧路径
+    v.loop = false;                    // 成片只播一遍：播完停住，要再看点「↻ 重播」
+    $('cmpPlay').hidden = true;
+    try { v.playbackRate = 1; } catch (_) {}   // REAL 可能把它留在 8x
+    v.src = url;                        // 只改 src：再调 load() 会把紧跟的 play() 打断
+    f.dataset.result = '1';
+    delete f.dataset.real;
+    $('monRev').textContent = 'RESULT · ' + (name || '') + (size ? ' · ' + size : '');
+    $('monRev').classList.add('on');
+    // 顶栏读数跟着换：否则放着切片，左上还挂着上一单的 SRC、右上写着 STANDBY
+    // 文件名是「01-主题.mp4」，取开头的序号就够了（百分号编码不碰数字）
+    const sl = /\/slices\/(\d+)/.exec(url);
+    if (sl) {
+      const n = $('out').querySelectorAll('.slicecard').length;
+      $('monSrc').textContent = 'SLICE ' + sl[1] + '/' + String(n || 0).padStart(2, '0');
+    }
+    $('monRec').textContent = '● RESULT';
+    markClipPlaying(url);
+    this.hint(); this.paint(); this.audio();
+    return true;
+  },
+
+  /* 监视框里现在是什么，文案就说什么——不让两处各说各的 */
+  hint() {
+    const w = this.what || '成片';
+    $('srcName').textContent = this.cmp === 'src'
+      ? '监视框里是对比中的原片（原速）。点「成片 ▸」切回来。'
+      : `监视框里是${w}（播一遍就停）。点「原片 ▸」可以跟原片对着看。`;
+  },
+
+  paint() {
+    const bar = $('monCmp');
+    if (!bar) return;
+    bar.hidden = !this.on;
+    const b = $('cmpBtn'), snd = $('cmpSnd');
+    if (b) {
+      b.textContent = this.cmp === 'src' ? '成片 ▸' : '原片 ▸';
+      b.title = this.cmp === 'src' ? '切回成片' : '切到原片，跟成片对着看';
+    }
+    if (snd) {
+      snd.textContent = this.snd ? '♪ 声' : '♪ 静';
+      snd.classList.toggle('off', !this.snd);
+      snd.setAttribute('aria-pressed', this.snd ? 'true' : 'false');
+    }
+    /* 重播只在"成片 + 已经播完"的时候出现，别的时候不占位置 */
+    const play = $('cmpPlay');
+    if (play) play.hidden = !(this.on && this.cmp === 'res' && $('pvVid') && $('pvVid').ended);
+  },
+
+  /* 切到原片：原速、单条素材、能听见原声；成片的播放位置先记下来 */
+  toSrc() {
+    if (!this.on || this.cmp === 'src' || !REAL.srcs.length) return;
+    const v = $('pvVid');
+    if (!v) return;
+    this.pos = v.ended ? 0 : (v.currentTime || 0);   // 播完了就记 0，否则切回来立刻又 ended
+    this.cmp = 'src';
+    REAL.cur = '';
+    v.loop = true;
+    try { v.playbackRate = 1; } catch (_) {}
+    v.src = '/api/media?path=' + encodeURIComponent(REAL.srcs[0].path);
+    $('monRev').textContent = 'SRC · ' + REAL.srcs[0].name + ' · 对比中';
+    this.hint(); this.paint(); this.audio();
+  },
+
+  toResult() {
+    if (!this.on || this.cmp === 'res') return;
+    const v = $('pvVid');
+    if (!v) return;
+    const at = this.pos;
+    let done = false;
+    const back = () => {
+      if (done) return;
+      done = true;
+      v.removeEventListener('loadedmetadata', back);
+      try { v.currentTime = at; } catch (_) {}
+      this.audio();
+    };
+    this.cmp = 'res';
+    REAL.cur = '';
+    v.addEventListener('loadedmetadata', back);
+    v.src = this.src;
+    $('monRev').textContent = 'RESULT · ' + (this.name || '成片');
+    this.hint(); this.paint();
+    setTimeout(back, 2500);            // 元数据一直不来也别卡在没声没画
+  },
+
+  sound() {
+    this.snd = !this.snd;
+    this.paint();
+    this.audio();
+  },
+
+  /* 播完不自动循环：想再看一遍就点这里（或点画面），从头放 */
+  replay() {
+    const v = $('pvVid');
+    if (!v || !this.on || this.cmp !== 'res') return;
+    try { v.currentTime = 0; } catch (_) {}
+    this.audio();
+    this.hint();
+    this.paint();
+  },
+
+  stop() {
+    if (!this.on) return;
+    this.on = false;
+    this.cmp = 'res';
+    this.name = ''; this.what = '';
+    const v = $('pvVid'), f = $('monFrame');
+    if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) {} }
+    REAL.cur = '';
+    if (f) delete f.dataset.result;
+    fitFrame();                        // 框跟着还原成 16:9（成片态已退出）
+    $('monRev').classList.remove('on');
+    $('monRev').textContent = '';
+    markClipPlaying('');               // 监视框空了，产物卡的高亮也该退掉
+    this.paint();
+    $('srcName').textContent = this.prevHint || '点左边素材列表里的 ▶，就能在这里播这条原片。';
+  },
+};
+
+$('cmpBtn').onclick = () => (RESULT.cmp === 'src' ? RESULT.toResult() : RESULT.toSrc());
+$('cmpSnd').onclick = () => RESULT.sound();
+$('cmpPlay').onclick = () => RESULT.replay();
+
+/* 监视框的长宽比跟着画面走（CSS 的 [data-fit] 管尺寸，这里只管把比例递过去）。
+   竖屏片放进 16:9 的框里，画面只能靠左右两条黑边撑着，人看到的就是"一大片空白"。
+   只在成片态生效——作业期垫底的原片是 cover 铺满，本来就不留边；
+   退出成片态立刻还原成 16:9，监视框该回到原来的样子。 */
+function fitFrame() {
+  const f = $('monFrame'), v = $('pvVid');
+  if (!f) return;
+  if (!RESULT.on || !v || !v.videoWidth || !v.videoHeight) {
+    delete f.dataset.fit;
+    f.style.removeProperty('--ar');
+    return;
+  }
+  f.style.setProperty('--ar', (v.videoWidth / v.videoHeight).toFixed(4));
+  f.dataset.fit = '1';
+}
+$('pvVid').addEventListener('loadedmetadata', fitFrame);
+
+/* 成片播到末尾就停住：不循环、不跳回开头，末帧留着让人看清最后一句 */
+$('pvVid').addEventListener('ended', () => {
+  if (!RESULT.on || RESULT.cmp !== 'res') return;
+  $('monRev').textContent = 'RESULT · 已播完 · 点 ↻ 重播';
+  $('srcName').textContent = `${RESULT.what || '成片'}播完一遍就停了（不循环）。要再看点「↻ 重播」，要对比点「原片 ▸」。`;
+  $('cmpPlay').hidden = false;
+});
+/* 点画面也能重播：成片态没有原生控制条，人最直觉的动作就是点画面 */
+$('monFrame').addEventListener('click', () => {
+  const v = $('pvVid');
+  if (v && v.ended && RESULT.on && RESULT.cmp === 'res') RESULT.replay();
+});
+
+/* ================= P12：日志说人话（NARR） =================
+   监视框上那行字不该是日志的复述，而该是"我在干什么"：把日志按语义归类，
+   每类翻成第一人称的一句话。**数只填日志里真有的**，不补、不猜、不编故事；
+   翻不出来就一句不说，宁可安静也不说假话。
+   原始日志照旧留在 TERMINAL——这里是旁白，不是替代品。 */
+const NARR = {
+  enabled: true,                 // 关掉就退回纯转写字幕，一行的事
+  seen: 0, q: [], busy: false, cool: {}, t: 0,
+
+  clip(s, n) {
+    const v = String(s || '');
+    return v.length > n ? v.slice(0, n - 1) + '…' : v;
+  },
+  clock(sec) {
+    const t = Math.max(0, Math.round(sec));
+    return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
+  },
+
+  /* 顺序有讲究：具体的在前，笼统的兜后。命中第一条就返回，后面的不再看 */
+  RULES: [
+    { re: /\[(?:error|fatal)\]|\bError:\s|\[失败\]/i, prio: 96, key: 'err',
+      say: () => '这一步没走通，原因在下面原文里' },
+
+    { re: /final\.mp4|\[done\]|已出片/i, prio: 92, key: 'done',
+      say: () => '好了，成片在这儿了，你点开看一遍' },
+
+    { re: /\[降级\]\s*(.+)/, prio: 88, key: 'deg',
+      say: (m) => '这里有一步降级了：' + NARR.clip(m[1], 20) },
+
+    { re: /\[plan\].*?(\d+)\s*处删减.{0,6}?删\s*([\d.]+)\s*s/, prio: 80, key: 'plan',
+      say: (m) => '我挑出 ' + m[1] + ' 处多余的，一共能省 ' + m[2] + ' 秒' },
+
+    { re: /\[probe\].*?素材\s*(\d+)\s*条.{0,8}?总时长\s*([\d.]+)\s*s/, prio: 78, key: 'sum',
+      say: (m) => '一共 ' + m[1] + ' 条素材，加起来 ' + m[2] + ' 秒，我先从头看一遍' },
+
+    /* 关掉原片声音这条路：不转写。短片整条留、长片按画面挑。说清楚，别让人以为在偷懒 */
+    { re: /不转写：这条只有\s*([\d.]+)\s*s，整条保留/, prio: 72, key: 'keepall', every: 20000,
+      say: (m) => '你关掉了原片声音，这条只有 ' + m[1] + ' 秒，我就不切了：'
+        + '整条画面都留着，只按画面写旁白' },
+
+    { re: /不转写：整条\s*([\d.]+)\s*s\s*全部保留/, prio: 72, key: 'keepall', every: 20000,
+      say: (m) => '你关掉了原片声音，那我就不听原声了：整条 ' + m[1]
+        + ' 秒画面都留着，只按画面写旁白' },
+
+    { re: /不转写：长片按镜头挑（原片\s*([\d.]+)\s*s\s*→\s*目标\s*(\d+)\s*s）/, prio: 73,
+      key: 'mutepick', every: 18000,
+      say: (m) => '这条有 ' + m[1] + ' 秒，有点长。你关了原声不代表不剪：'
+        + '我先按画面挑出有动静的，留 ' + m[2] + ' 秒左右' },
+
+    { re: /保留\s*(\d+)\s*段共\s*([\d.]+)\s*s，丢掉\s*([\d.]+)\s*s/, prio: 76, key: 'mutecut',
+      say: (m) => '挑完了：留 ' + m[1] + ' 段、一共 ' + m[2] + ' 秒，'
+        + '丢掉 ' + m[3] + ' 秒没动静的空镜' },
+
+    { re: /^(.+?)\s+(\d+)x(\d+)\s+(\d+)fps\s+([\d.]+)\s*s\s*音频=(有|无)/,
+      prio: 74, key: 'file', every: 2600,
+      say: (m) => '我拿到你给的《' + NARR.clip(m[1], 16) + '》，' + m[5] + ' 秒，'
+        + (m[6] === '有' ? '有声音' : '没声音') },
+
+    { re: /\[render\].*?切片\s*(\d+)\s*\/\s*(\d+)/, prio: 66, key: 'seg',
+      say: (m) => '第 ' + m[1] + ' 段接好了，还剩 ' + Math.max(0, +m[2] - +m[1]) + ' 段' },
+
+    { re: /\[voice\]/, prio: 62, key: 'voice', every: 14000,
+      say: () => '我在配旁白，一句一句对时间' },
+
+    { re: /\[cover\]/, prio: 60, key: 'cover',
+      say: () => '顺手做张封面，挑开头最清楚的那一帧' },
+
+    { re: /\[(?:audit|sub)\]/, prio: 58, key: 'audit',
+      say: () => '字幕压上去了，我再对一遍有没有错字' },
+
+    /* 转写收尾：要求这一行里没有 "24/58.4s" 这种进度，免得跟上面那条抢 */
+    { re: /\[transcribe\](?![^\n]*\d+\s*\/[^\n]*s)/, prio: 56, key: 'trdone', every: 7000,
+      say: () => '听完了，哪句该留、哪句是废话，我心里有数了' },
+
+    { re: /\[transcribe\].*?(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*s/,
+      prio: 54, key: 'tr', every: 9000,
+      say: (m) => '我在听你说话，已经听清 ' + Math.round(+m[1]) + ' 秒' },
+
+    /* ffmpeg 的机器进度：只按冷却说一句，绝不逐行念 */
+    { re: /\btime=(\d+):(\d+):([\d.]+)/, prio: 34, key: 'ff', every: 11000,
+      say: (m) => '片子正在重新拼，已经到 '
+        + NARR.clock(+m[1] * 3600 + +m[2] * 60 + +m[3]) },
+  ],
+
+  /* 一行日志 → 一句话。冷却没过就当没有这句 */
+  pick(line, now) {
+    const s = String(line || '');
+    if (!s) return null;
+    for (const r of this.RULES) {
+      const m = r.re.exec(s);
+      if (!m) continue;
+      if (now - (this.cool[r.key] || -1e9) < (r.every || 1500)) continue;
+      let text = '';
+      try { text = String(r.say(m) || ''); } catch (_) { continue; }
+      if (!text) continue;
+      return { text, prio: r.prio, key: r.key };
+    }
+    return null;
+  },
+
+  /* 每一轮只看新来的那几行，挑最值得说的一句。扫完就推进水位，不补念历史 */
+  scan() {
+    if (!this.enabled) return;
+    const buf = S.logBuf;
+    if (!buf.length) return;
+    if (buf.length < this.seen) this.seen = 0;              // 整块重画过
+    if (this.seen === 0 && buf.length > 30) this.seen = buf.length - 1;
+    if (this.seen >= buf.length) { this.seen = buf.length; return; }
+
+    const now = performance.now();
+    let best = null;
+    for (let i = this.seen; i < buf.length; i++) {
+      const hit = this.pick(buf[i], now);
+      if (hit && (!best || hit.prio > best.prio)) best = hit;
+    }
+    this.seen = buf.length;
+    if (best) { this.cool[best.key] = now; this.push(best.text, best.prio, best.key); }
+  },
+
+  push(text, prio, key) {
+    /* 同一类话只留最新的：日志里的进度是往前走的，留着"听清 12 秒"没意义 */
+    if (key) {
+      const i = this.q.findIndex(x => x.key === key);
+      if (i >= 0) this.q.splice(i, 1);
+    }
+    /* 结论类（决策、收尾、失败、降级）插队首：它比排队等着的进度重要——
+       进度晚两秒说没事，结论晚了人已经看不到 */
+    if (prio >= 80) {
+      this.q.unshift({ text, prio, key });
+      if (this.q.length > 4) this.q.pop();
+    } else if (this.q.length >= 3) {
+      if (prio <= this.q[this.q.length - 1].prio) return;   // 满了只收更重要的
+      this.q.pop();
+      this.q.push({ text, prio, key });
+    } else {
+      this.q.push({ text, prio, key });
+    }
+    this.drain();
+  },
+
+  /* 一句一句说，说完再取下一条；队列空了把话筒还给转写循环 */
+  drain() {
+    if (this.busy) return;
+    if (!this.q.length) { OV.next(); return; }
+    this.busy = true;
+    const it = this.q.shift();
+    /* 后面还堵着话就说快些，否则排队的进度会过期；空档才慢慢说 */
+    const hold = this.q.length
+      ? Math.max(1100, it.text.length * 45 + 420)
+      : Math.max(2400, it.text.length * 96 + 900);
+    OV.say(it.text);
+    clearTimeout(this.t);
+    this.t = setTimeout(() => { this.busy = false; this.drain(); }, hold);
+  },
+
+  reset() {
+    this.q.length = 0;
+    this.busy = false;
+    this.cool = {};
+    clearTimeout(this.t);
+    this.seen = S.logBuf.length;
+  },
+};
+
+/* ================= P10b：SWARM 多光标（派活版） =================
+   P10a 的毛病不是参数不当，是模型不对：光标一直被拴在一个点上做指数平滑，
+   目标几秒才挪一次、每次只挪十几像素，所以看上去"钉在那儿"。这里换三件事：
+   1. 位移按速度上限逼近（vm px/ms），几十像素也要走几帧——"冲"这件事才看得见
+   2. 底盘（画面/栅格/工位/分段/日志）跟随真实量；跑腿（runner）由真实日志触发行程，
+      哪一行日志是哪个工位吐的，就冲去那个工位按一下——跨区位移，这才是大动作
+   3. 到位必按：光标自己缩放 + 落点扩一圈涟漪 + 目标内凹提亮，每次都有反馈
+   规矩照旧：位置只来自真实数据，不派发 click、不碰业务；几何只在 dirty 时读。 */
+const SWARM = {
+  enabled: true, on: false, result: false, agents: [], raf: 0, last: 0,
+  geo: {}, dirty: true, snap: null, haltAt: 0, lastSfx: 0, lhVal: 0,
+  logN: 0, lastPush: 0, tasks: [], runSeq: 0,
+
+  SHAPE: {
+    arrow: 'M1 1 L1 15 L5 11 L7.6 17 L10.4 15.8 L7.9 10 L12.6 10 Z',
+    cross: 'M7 1.5 V16.5 M1.5 9 H12.5',
+    ibeam: 'M4 3 H10 M7 1 V17 M4 15 H10',
+    pen: 'M2 16.5 L4.5 9.5 L10.5 3 L13 5.5 L6.5 11.5 Z',
+  },
+
+  /* 档位：常驻底盘最多几个、同时最多几个跑腿的。
+     std = 6 底盘 + 2 跑腿，峰值 8；max = 8 + 2，峰值 10；calm 只留三件 */
+  max() { return PREF.level === 'calm' ? 3 : PREF.level === 'max' ? 8 : 6; },
+  runners() { return PREF.level === 'calm' ? 0 : 2; },
+  order() {
+    if (PREF.level === 'calm') return ['frame', 'lane1', 'log'];
+    if (PREF.level === 'max') return ['frame', 'grid', 'lane1', 'lane2', 'lane3', 'seg', 'log', 'seq'];
+    return ['frame', 'grid', 'lane1', 'lane2', 'seg', 'log', 'seq'];
+  },
+
+  /* 锚点几何缓存。绑住元素本身：lane 行被 LANES 重建过就自动重读，不认旧 rect */
+  rect(id, el) {
+    if (!el) return null;
+    const c = this.geo[id];
+    if (!this.dirty && c && c.el === el) return c.r;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 1 && r.height > 1)) { delete this.geo[id]; return null; }
+    this.geo[id] = { el, r };
+    return r;
+  },
+
+  /* 行高只问一次：日志光标靠它算行位，不必每帧 getComputedStyle */
+  lineH(el) {
+    if (!this.dirty && this.lhVal) return this.lhVal;
+    this.lhVal = parseFloat(getComputedStyle(el).lineHeight) || 19;
+    return this.lhVal;
+  },
+
+  /* 收集底盘候选。每一项都必须有真实数据握在手里；拿不到就整项不返回 */
+  want() {
+    const A = [];
+
+    /* 完成态：只留成品光标，落在真实成品上 */
+    if (this.result) {
+      const box = $('out');
+      const v = box && box.querySelector('video');
+      const or = this.rect('out', v || box);
+      if (or) {
+        A.push({ k: 'out', kind: 'arrow', el: v || box, ok: true, vm: .45,
+          x: or.left + or.width * 0.5, y: or.top + Math.min(48, or.height * 0.5) });
+      } else {
+        /* 产物区在作业模式下可能被收起，量不到尺寸：那就落在监视框里的成片上——
+           那才是人这时候真正在看的"片"，交片的手势也就不该消失 */
+        const fr = this.rect('frame', $('monFrame'));
+        if (fr) {
+          A.push({ k: 'out', kind: 'arrow', el: $('monFrame'), ok: true, vm: .45,
+            x: fr.left + fr.width * 0.5, y: fr.top + fr.height * 0.46 });
+        }
+      }
+      return A;
+    }
+
+    const snap = this.snap || {};
+    const steps = snap.steps || [];
+
+    /* ① 画面：原片播放头在成片时间轴上的真实位置（REAL.head），x 跟真时间走 */
+    const fr = this.rect('frame', $('monFrame'));
+    if (fr && REAL.on && REAL.total > 0 && !RESULT.on) {
+      const t = REAL.head();
+      if (t != null) {
+        A.push({ k: 'frame', kind: 'cross', el: $('monFrame'), vm: .55,
+          x: fr.left + 12 + Math.min(1, t / REAL.total) * (fr.width - 24),
+          y: fr.top + fr.height * 0.42 });
+      }
+    }
+
+    /* ② 栅格：落在当前已点亮的那一格中心——一格就是真一秒 */
+    if (GRID.n > 0 && GRID.cells.length) {
+      const gi = Math.max(0, Math.min(GRID.cells.length - 1, (GRID.lit || 1) - 1));
+      const cell = GRID.cells[gi];
+      const cr = this.rect('grid', cell);
+      if (cr) {
+        A.push({ k: 'grid', kind: 'arrow', el: cell, vm: .3,
+          x: cr.left + cr.width * 0.5, y: cr.top + cr.height * 0.5 });
+      }
+    }
+
+    /* ③④⑤ 工位：进度条末端。只认真在跑且读得到 pct 的工位——
+       管线是串行的，所以多数时候只有一个；第二、第三个只在真并发时出现，绝不补 */
+    const lanes = [...$('laneList').children];
+    const running = steps.filter(s => s.status === 'running' && s.pct != null);
+    running.slice(0, 3).forEach((s, i) => {
+      const row = lanes[steps.indexOf(s)];
+      const bar = row && row.querySelector('.lb');
+      const br = this.rect('lane' + (i + 1), bar);
+      if (!br) return;
+      const p = Math.max(0, Math.min(1, (+s.pct) / 100));
+      A.push({ k: 'lane' + (i + 1), kind: i ? 'cross' : 'ibeam', el: bar, vm: .5,
+        x: br.left + p * br.width, y: br.top + br.height * 0.5 });
+    });
+
+    /* ⑥ 分段条：已点亮的比例落在条带的哪一段 */
+    const strip = $('segStrip');
+    const sr = this.rect('strip', strip);
+    if (sr && GRID.n > 0 && GRID.lit >= 0) {
+      A.push({ k: 'seg', kind: 'arrow', el: strip, vm: .5,
+        x: sr.left + 2 + (GRID.lit / GRID.n) * (sr.width - 4),
+        y: sr.top + sr.height * 0.5 });
+    }
+
+    /* ⑥ 进度读数：落在标题行的真实百分比上（进度条收起时也看得见） */
+    const meta = $('seqMeta');
+    const mr = this.rect('seq', meta);
+    if (mr) {
+      A.push({ k: 'seq', kind: 'arrow', el: meta, vm: .5,
+        x: mr.left + mr.width * 0.5, y: mr.top + mr.height * 0.5 });
+    }
+
+    /* ⑦ 日志：停在最后一行行首。行数取真实日志条数，滚到底就贴底 */
+    const log = $('log');
+    const lr = this.rect('log', log);
+    if (lr && S.logBuf.length) {
+      const lh = this.lineH(log);
+      const rows = Math.max(1, Math.floor((lr.height - 22) / lh));
+      const n = S.logBuf.length;
+      const y = n >= rows ? lr.bottom - 11 - lh / 2
+        : lr.top + 11 + (n - 0.5) * lh;
+      A.push({ k: 'log', kind: 'pen', el: log, vm: .5, x: lr.left + 8, y });
+    }
+
+    const keep = [];
+    for (const k of this.order()) {
+      const hit = A.find(a => a.k === k);
+      if (hit) keep.push(hit);
+      if (keep.length >= this.max()) break;
+    }
+    return keep;
+  },
+
+  /* 一趟行程的落脚点：按日志前缀找它真正的产出位置，而不是全都挤到工位行。
+     转写/配音 → 那道工序的行；决策 → 分段条（删减段落就画在这儿）；
+     渲染/封面 → 监视框画面；探针 → 源读数。找不到就整趟不跑，不硬凑 */
+  spotFor(key) {
+    const steps = (this.snap && this.snap.steps) || [];
+
+    if (key === 'plan' || key === 'audit') {
+      const sr = this.rect('strip', $('segStrip'));
+      if (sr) {
+        return { el: $('segStrip'), x: sr.left + sr.width * 0.72,
+          y: sr.top + sr.height * 0.5 };
+      }
+    }
+    if (key === 'render' || key === 'cover') {
+      const fr = this.rect('frame', $('monFrame'));
+      if (fr) {
+        return { el: $('monFrame'), x: fr.left + fr.width * 0.66,
+          y: fr.top + fr.height * 0.58 };
+      }
+    }
+    if (key === 'probe') {
+      const mr = this.rect('src', $('monSrc'));
+      if (mr) {
+        return { el: $('monSrc'), x: mr.left + mr.width * 0.5,
+          y: mr.top + mr.height * 0.5 };
+      }
+    }
+
+    const i = steps.findIndex(s => s.key === key);
+    if (i < 0) return null;
+    const row = $('laneList').children[i];
+    const r = this.rect('spot' + i, row);
+    if (!r) return null;
+    const bar = row.querySelector('.lb');
+    const br = (bar && this.rect('spotb' + i, bar)) || r;
+    return { el: row, x: br.left + Math.min(28, Math.max(8, br.width * 0.08)),
+      y: r.top + r.height * 0.5 };
+  },
+
+  mk(k, run) {
+    const el = document.createElement('span');
+    el.className = 'swcur';
+    el.dataset.sw = k;
+    el.innerHTML = '<svg viewBox="0 0 14 18" aria-hidden="true"><path d=""></path></svg>';
+    document.body.appendChild(el);
+    const rip = document.createElement('span');
+    rip.className = 'swrip';
+    document.body.appendChild(rip);
+    return { k, el, rip, path: el.querySelector('path'), x: 0, y: 0, tx: 0, ty: 0,
+      kind: '', armed: false, src: null, run: !!run, state: '', until: 0,
+      vm: .55, at: 0, ht: 0, tt: 0 };
+  },
+
+  kill(i) {
+    const a = this.agents[i];
+    if (!a) return;
+    a.el.remove();
+    if (a.rip) a.rip.remove();
+    clearTimeout(a.ht); clearTimeout(a.tt);
+    this.agents.splice(i, 1);
+  },
+
+  /* 四形态用同一个 <path> 换 d，不换节点。arrow / pen 是实心的，十字与 I 型描边 */
+  shape(a, kind) {
+    if (a.kind === kind) return;
+    a.kind = kind;
+    const filled = kind === 'arrow' || kind === 'pen';
+    a.path.setAttribute('d', this.SHAPE[kind] || this.SHAPE.arrow);
+    a.path.setAttribute('fill', filled ? 'currentColor' : 'none');
+    a.path.setAttribute('stroke', filled ? 'rgba(2,10,18,.85)' : 'currentColor');
+    a.path.setAttribute('stroke-width', filled ? '1' : '1.6');
+  },
+
+  /* 按下：光标压一下 + 落点扩一圈 + 目标内凹提亮。只改样式，不碰业务 */
+  hit(a) {
+    const now = performance.now();
+    /* at 为 0 是"还没按过"，不能拿它当节流基准，否则页面刚开的那几百毫秒里第一次按下会被吞掉 */
+    if (a.at && now - a.at < 420) return;     // 同一个光标不连按，再密就是噪音
+    a.at = now;
+
+    const el = a.src && a.src.el;
+    if (el && el.classList) {
+      el.classList.add('sw-hit');
+      clearTimeout(a.ht);
+      a.ht = setTimeout(() => el.classList.remove('sw-hit'), 280);
+    }
+    a.el.classList.add('tap');
+    clearTimeout(a.tt);
+    a.tt = setTimeout(() => a.el.classList.remove('tap'), 130);
+
+    if (a.rip) {
+      try {
+        a.rip.animate([
+          { transform: 'translate3d(' + (a.x - 7) + 'px,' + (a.y - 7) + 'px,0) scale(.4)', opacity: .95 },
+          { transform: 'translate3d(' + (a.x - 7) + 'px,' + (a.y - 7) + 'px,0) scale(4.6)', opacity: 0 },
+        ], { duration: 560, easing: 'cubic-bezier(.18,.62,.2,1)' });
+      } catch (_) {}
+    }
+    if (now - this.lastSfx > 160) { this.lastSfx = now; SFX.step(); }
+  },
+
+  /* 派活：一条日志就是一趟行程。来源不在队列里堆积——演不完的丢掉，
+     真实数据一条不少地都在日志里，丢的只是动画 */
+  push(key) {
+    if (!key || !this.on) return;
+    const now = performance.now();
+    if (now - this.lastPush < 260) return;      // ffmpeg 每秒十几行，不逐行演
+    this.lastPush = now;
+    if (this.tasks.length >= 2) this.tasks.shift();
+    this.tasks.push(key);
+  },
+
+  pump() {
+    if (!this.on || !this.tasks.length) return;
+    const cap = this.runners();
+    if (!cap) { this.tasks.length = 0; return; }
+    let busy = 0;
+    for (const a of this.agents) if (a.run) busy++;
+    if (busy >= cap) return;
+
+    const key = this.tasks.shift();
+    const spot = this.spotFor(key);
+    const lr = this.rect('log', $('log'));
+    if (!spot || !lr) return;
+
+    const a = this.mk('run' + (++this.runSeq), true);
+    a.x = lr.left + 16; a.y = lr.bottom - 14;   // 从刚吐出这行日志的地方出发
+    a.tx = spot.x; a.ty = spot.y;
+    a.src = { el: spot.el };
+    a.vm = 1.35;                                 // 跑腿比跟随快两倍半，肉眼就是冲
+    a.state = 'go';
+    this.shape(a, 'arrow');
+    a.el.classList.add('on');
+    this.agents.push(a);
+  },
+
+  tick(ts) {
+    this.raf = 0;
+    if (!this.on) return;
+    const dt = Math.min(0.06, (ts - (this.last || ts)) / 1000);
+    this.last = ts;
+
+    const want = this.want();
+    const seen = new Set(want.map(w => w.k));
+
+    /* 数据没了就整块撤场。跑腿的自己管生命周期，不在这里收 */
+    for (let i = this.agents.length - 1; i >= 0; i--) {
+      const a = this.agents[i];
+      if (a.run || seen.has(a.k)) continue;
+      this.kill(i);
+    }
+    for (const w of want) {
+      let a = this.agents.find(x => x.k === w.k && !x.run);
+      if (!a) {
+        a = this.mk(w.k);
+        a.x = w.x; a.y = w.y;
+        this.agents.push(a);
+      }
+      /* 目标挪了 6px 以上才算换了个地方：站定之后不反复按 */
+      if (Math.hypot(w.x - a.tx, w.y - a.ty) > 6) a.armed = false;
+      a.tx = w.x; a.ty = w.y; a.src = w; a.vm = w.vm || .55;
+      this.shape(a, w.kind);
+      if (a.el.classList.contains('ok') !== !!w.ok) a.el.classList.toggle('ok', !!w.ok);
+      a.el.classList.add('on');
+    }
+
+    this.pump();
+
+    for (let i = this.agents.length - 1; i >= 0; i--) {
+      const a = this.agents[i];
+      /* 速度上限逼近：几十像素也要走几帧，冲这一下才看得见；末步自己精准落位 */
+      const dx = a.tx - a.x, dy = a.ty - a.y;
+      const d = Math.hypot(dx, dy);
+      const step = a.vm * dt * 1000;
+      if (d <= step || d < 0.4) { a.x = a.tx; a.y = a.ty; }
+      else { a.x += dx / d * step; a.y += dy / d * step; }
+      a.el.style.transform = 'translate3d(' + a.x.toFixed(1) + 'px,'
+        + a.y.toFixed(1) + 'px,0)';
+
+      if (a.run) {
+        if (a.state === 'go' && d < 2) {
+          this.hit(a); a.state = 'hold'; a.until = ts + 620;
+        } else if (a.state === 'hold' && ts > a.until) {
+          a.el.classList.remove('on'); a.state = 'bye'; a.until = ts + 320;
+        } else if (a.state === 'bye' && ts > a.until) {
+          this.kill(i);
+        }
+      } else if (d < 2 && !a.armed) {
+        a.armed = true; this.hit(a);
+      }
+    }
+    this.dirty = false;
+
+    if (this.result && this.haltAt && Date.now() > this.haltAt) return this.halt();
+    this.raf = requestAnimationFrame((ts2) => this.tick(ts2));
+  },
+
+  start() {
+    if (!this.enabled) return;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    this.stop();                     // 上一单的残留先清干净，不叠着跑
+    this.on = true;
+    this.last = 0;
+    this.logN = S.logBuf.length;     // 历史日志不补演，只从这一刻往后派活
+    this.tasks.length = 0;
+    this.markDirty();
+    this.raf = requestAnimationFrame((ts) => this.tick(ts));
+  },
+
+  stop() {
+    this.on = false; this.result = false; this.haltAt = 0;
+    if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
+    for (const a of this.agents) {
+      a.el.remove();
+      if (a.rip) a.rip.remove();
+      clearTimeout(a.ht); clearTimeout(a.tt);
+    }
+    this.agents = []; this.tasks.length = 0; this.logN = 0;
+    this.markDirty();
+  },
+
+  /* 完成态：只留成品光标；9 秒后停循环，但光标留在原地不突然消失 */
+  finish(ok) {
+    if (!this.on) return;
+    if (!ok) return this.stop();
+    this.result = true;
+    this.tasks.length = 0;
+    for (let i = this.agents.length - 1; i >= 0; i--) if (this.agents[i].run) this.kill(i);
+    this.markDirty();
+    this.haltAt = Date.now() + 9000;
+  },
+
+  halt() {
+    if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
+    this.haltAt = 0;
+  },
+
+  /* 快照只用来两件事：给 wanted 取 steps，和把新日志翻译成行程 */
+  sync(snap) {
+    this.snap = snap;
+    const n = S.logBuf.length;
+    if (n > this.logN && this.logN > 0) {
+      const line = S.logBuf[n - 1] || '';
+      const m = /^\[([\w-]+)\]/.exec(line);
+      const key = m ? m[1]
+        : (((snap || {}).steps || []).find(s => s.status === 'running') || {}).key;
+      this.push(key);
+    }
+    this.logN = n;
+  },
+
+  markDirty() { this.dirty = true; this.geo = {}; this.lhVal = 0; },
+};
+
+/* 布局变了才重读几何。日志内部滚动不算（那是 log 自己滚，不是页面动） */
+addEventListener('resize', () => SWARM.markDirty(), { passive: true });
+addEventListener('scroll', (e) => {
+  if (e.target && e.target.id === 'log') return;
+  SWARM.markDirty();
+}, { passive: true, capture: true });
+
+/* ================= P9：音效（WebAudio 现场合成，零音频文件） =================
+   上下文只在用户点「开始剪辑」后建；关掉则一个节点都不建（这才是"零发声"）。 */
+const SFX = {
+  on: true, ctx: null, master: null,
+
+  ensure() {
+    if (!this.on) return null;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!this.ctx) {
+      try { this.ctx = new AC(); } catch (_) { return null; }
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 1;
+      this.master.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    return this.ctx;
+  },
+
+  /* 三个立刻安静下来的地方：关掉音效、切走标签页/失焦、监视框真画面在播时降到 40% */
+  want() {
+    if (!this.on || document.hidden || !document.hasFocus()) return 0;
+    const v = $('pvVid');
+    return (v && !v.paused && !v.ended) ? 0.4 : 1;
+  },
+
+  duck() {
+    if (!this.master || !this.ctx) return;
+    try { this.master.gain.setTargetAtTime(this.want(), this.ctx.currentTime, 0.04); } catch (_) {}
+  },
+
+  blip(freq, dur, vol, type, delay) {
+    const c = this.ensure();
+    if (!c || !this.want()) return;          // 静音/失焦时连节点都不建
+    const t = c.currentTime + (delay || 0);
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+
+  step()  { this.blip(1320, 0.05, 0.05, 'square'); },                     // 阶段切换：极短 click
+  burst() { [0, 0.075, 0.15].forEach((d, i) => this.blip(520 + i * 180, 0.1, 0.06, 'triangle', d)); }, // 决策三连音（上行）
+  lock()  { this.blip(180, 0.5, 0.16, 'sine'); this.blip(268, 0.42, 0.06, 'sine', 0.03); },  // LOCKED：低频一声
+  fault() { this.blip(300, 0.18, 0.11, 'sawtooth'); this.blip(140, 0.42, 0.11, 'sawtooth', 0.18); }, // FAULT：下行两音
+};
+
+EVT.on('job:start', () => SFX.burst());
+EVT.on('stage:enter', (d) => (d && d.key === 'plan' ? SFX.burst() : SFX.step()));
+EVT.on('job:done', () => SFX.lock());
+EVT.on('job:fail', () => SFX.fault());
+addEventListener('blur', () => SFX.duck());
+addEventListener('focus', () => SFX.duck());
+document.addEventListener('visibilitychange', () => SFX.duck());
+
+/* 顶栏两个开关：音效、动效强度，都写 localStorage，下次开机按你的选择来 */
+const PREF = {
+  sfx: localStorage.getItem('vu.sfx') !== '0',
+  level: ['calm', 'std', 'max'].includes(localStorage.getItem('vu.level'))
+    ? localStorage.getItem('vu.level') : 'std',
+
+  paint() {
+    document.body.dataset.level = this.level;
+    const s = $('sfxBtn'), l = $('lvlBtn');
+    if (s) {
+      s.textContent = this.sfx ? 'SFX ON' : 'SFX OFF';
+      s.classList.toggle('off', !this.sfx);
+      s.setAttribute('aria-pressed', this.sfx ? 'true' : 'false');
+      s.title = this.sfx ? '音效已开（本地合成）· 点一下关掉' : '音效已关 · 点一下打开';
+    }
+    if (l) {
+      l.textContent = 'LVL ' + this.level.toUpperCase();
+      l.classList.toggle('off', this.level === 'calm');
+      l.title = '动效强度：' + ({ calm: 'CALM 只留事件与读数', std: 'STD 标准', max: 'MAX 栅格更密' })[this.level] + '（点一下换档）';
+    }
+  },
+
+  init() {
+    SFX.on = this.sfx;
+    this.paint();
+    const s = $('sfxBtn'), l = $('lvlBtn');
+    if (s) s.onclick = () => {
+      this.sfx = !this.sfx; SFX.on = this.sfx;
+      localStorage.setItem('vu.sfx', this.sfx ? '1' : '0');
+      const c = SFX.ctx, m = SFX.master;
+      if (m && c) { try { m.gain.setTargetAtTime(0, c.currentTime, 0.01); } catch (_) {} }
+      this.paint();
+      if (this.sfx) SFX.step();        // 打开时给一声，确认真的有声音
+    };
+    if (l) l.onclick = () => {
+      const order = ['calm', 'std', 'max'];
+      this.level = order[(order.indexOf(this.level) + 1) % order.length];
+      localStorage.setItem('vu.level', this.level);
+      this.paint();
+      GRID.rebuild();                  // 栅格列数跟着档位走：最大档更密，CALM 由 CSS 藏掉
+      SFX.step();
+    };
+  },
+};
+PREF.init();
+
+/* 进度面板：默认收起，点标题展开；失败时自动展开（在 poll 里） */
+const SEQ = {
+  set(open) {
+    const el = $('seqPanel');
+    if (!el) return;
+    el.dataset.open = open ? '1' : '0';
+    $('seqHd').setAttribute('aria-expanded', open ? 'true' : 'false');
+    localStorage.setItem('vu.seq.open', open ? '1' : '0');
+  },
+  init() {
+    this.set(localStorage.getItem('vu.seq.open') === '1');
+    const hd = $('seqHd');
+    const flip = () => this.set($('seqPanel').dataset.open !== '1');
+    hd.addEventListener('click', flip);
+    hd.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); }
+    });
+  },
+};
+SEQ.init();
+
+/* 顶栏时钟 + 监视框底部波形（纯装饰，节奏靠 CSS） */
+(function hudChrome() {
+  const clock = $('hudClock');
+  const p = (n) => String(n).padStart(2, '0');
+  const tick = () => {
+    const d = new Date();
+    clock.textContent = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+  tick();
+  setInterval(tick, 1000);
+
+  const wave = $('monWave');
+  wave.innerHTML = Array.from({ length: 44 }, () => '<i></i>').join('');
+  wave.querySelectorAll('i').forEach((b, i) => {
+    b.style.animationDelay = (i * 37 % 900) + 'ms';
+    b.style.animationDuration = (900 + (i * 53 % 700)) + 'ms';
+  });
+})();
+
+/* ================= P12：刷新不丢现场 =================
+   本地只存「我选了哪些素材、填了什么参数、在跑哪个作业」，
+   进度 / 日志 / 成片一律以服务端快照为准——本地不伪造状态。
+   顺序很要紧：先恢复素材并 renderVideos（它会触发 showPreview 里的 stop），
+   再起 OV / RESULT，否则刚恢复的成片会被那次 stop 顺手关掉。 */
+const SESSION = {
+  KEY: 'vu.sess',
+  ready: false,                          // 恢复完成前不许写，否则 startup 那次 renderVideos 会把存档冲成空
+  FIELDS: ['topic', 'ratio', 'fit', 'res', 'script', 'subFont', 'coverFont', 'coverTitle',
+           'sliceWant', 'sliceMin', 'sliceMax'],
+  FLAGS: ['burnSubs', 'keepAudio', 'autoVoice', 'makeCover', 'sliceOn'],
+
+  save() {
+    if (!this.ready) return;
+    const d = {
+      v: 1, job: S.job || '', dir: S.editDir || '', sl: S.lastSlice || '', f: {}, c: {},
+      videos: S.videos.map(v => ({ name: v.name, path: v.path, size: v.size || '' })),
+      music: S.music ? { name: S.music.name, path: S.music.path, size: S.music.size || '' } : null,
+    };
+    for (const id of this.FIELDS) { const e = $(id); if (e) d.f[id] = e.value; }
+    for (const id of this.FLAGS) { const e = $(id); if (e) d.c[id] = !!e.checked; }
+    try { localStorage.setItem(this.KEY, JSON.stringify(d)); } catch (_) {}
+  },
+
+  read() {
+    try {
+      const d = JSON.parse(localStorage.getItem(this.KEY) || 'null');
+      return d && d.v === 1 ? d : null;
+    } catch (_) { return null; }
+  },
+
+  boot() {
+    const d = this.read();
+    if (d && d.dir) { S.editDir = d.dir; syncEditGo(); }   // 刷新后「时间线剪辑」还指着上一单
+    if (!d) { this.ready = true; return this.resume(''); }   // 没存过也要问一次服务端：可能在别的标签页开的作业
+    for (const id of this.FIELDS) {
+      if (typeof d.f[id] === 'string') { const e = $(id); if (e) e.value = d.f[id]; }
+    }
+    for (const id of this.FLAGS) {
+      if (id in d.c) { const e = $(id); if (e) e.checked = !!d.c[id]; }
+    }
+    sliceUiSync();                                        // 勾了切片就把参数露出来
+    S.lastSlice = d.sl || '';
+    S.videos = (d.videos || []).filter(v => v && v.path);
+    S.music = (d.music && d.music.path) ? d.music : null;
+    renderVideos(); renderMusic();
+    this.ready = true;                                     // 到这里现场才落地，之后才允许写回
+    this.resume(d.job || '');
+  },
+
+  /* 接回作业：running 继续轮询；done / failed 把现场一次还原，刷新完还能看片拿文件 */
+  async resume(id) {
+    let jid = id;
+    if (!jid) {
+      try {
+        const d = await api('/api/jobs');
+        const run = (d.jobs || []).find(j => j.status === 'running' || j.status === 'queued');
+        if (!run) {
+          // 没有在跑的作业。上一单要是切片，把候选卡和产物摆回来——
+          // 「出片后改勾选重渲」得能跨过一次刷新，不然这功能只活在一个页面生命周期里。
+          if (S.lastSlice) await this.restoreSlice(S.lastSlice);
+          return;
+        }
+        jid = run.id;
+      } catch (_) { return; }
+    }
+
+    let snap;
+    try { snap = await api('/api/jobs/' + jid); }
+    catch (_) {
+      /* 服务端已经没有这个作业（重启过 / 目录清过）：清标记，不假装还在跑 */
+      S.job = null; this.save();
+      return;
+    }
+
+    S.logSeq = null;                            // 先拿一次全量，日志窗口之外的旧行也补得上
+    beginJob(jid, 'resume');
+    // 必须放在 beginJob 之后：beginJob 会把 editDir 清空（新作业的目录要等快照才知道）
+    if (snap.edit_dir) { S.editDir = snap.edit_dir; syncEditGo(); }
+    OV.start(jid);
+    renderSteps(snap); OV.sync(snap); renderDegraded(snap);
+    emitStages(snap); applyLogs(snap);
+    NARR.scan();                                // 刷新接回也要把当前那一步说一句
+
+    if (snap.status === 'running' || snap.status === 'queued') {
+      setStatus('运行中', true);
+      SEQ.set(false);
+      $('cancel').disabled = false;
+      $('go').disabled = true;
+      clearInterval(S.timer);
+      S.timer = setInterval(poll, 200);
+      return;
+    }
+
+    if (snap.mode === 'slice') { renderSliceOutputs(snap); renderSlicePicks(snap); }
+    else renderOutputs(snap);
+    if (snap.status === 'done') {
+      OV.setTc(snap.elapsed || 0);              // 读数上的 T+ 用服务端的真实耗时
+      OV.finish(true);
+      RESULT.play(snap);
+      setStatus('完成', true);
+      SEQ.set(true);
+      $('cancel').disabled = true;
+      $('openDir').disabled = !snap.edit_dir;
+    } else {
+      OV.finish(false);
+      setStatus(snap.status === 'failed' ? '失败' : '已取消', false);
+      SEQ.set(true);
+      if (snap.error) $('formErr').innerHTML = `<div class="err-box">${escapeHtml(snap.error)}</div>`;
+      $('cancel').disabled = true;
+    }
+    S.job = null;
+    this.save();
+    keySync();
+  },
+
+  /* 刷新后把上一单切片摆回来：产物 + 候选卡（勾选态就是这一轮渲了的） */
+  async restoreSlice(jid) {
+    let snap;
+    try { snap = await api('/api/jobs/' + jid); }
+    catch (_) {
+      // 服务端已经没有这一单（重启过 / 目录清过）：忘了它，别每次开页面都白问一次
+      S.lastSlice = ''; this.save(); return;
+    }
+    if (snap.status !== 'done' || snap.mode !== 'slice') { S.lastSlice = ''; this.save(); return; }
+    if (snap.edit_dir) { S.editDir = snap.edit_dir; syncEditGo(); }
+    $('sliceOn').checked = true; sliceUiSync();
+    renderSteps(snap); renderDegraded(snap); applyLogs(snap);
+    renderSliceOutputs(snap); renderSlicePicks(snap);
+    setStatus('完成', true);
+    $('cancel').disabled = true;
+    $('openDir').disabled = !snap.edit_dir;
+    keySync();
+  },
+};
+
+/* ---------- 配置：换模型 / 存 Key / 原地重启（P17） ----------
+   保存不改动别的键，只写 config.json 的 llm 段。config.load() 每次调用都重读磁盘，
+   所以「保存 → 下一句就用新模型」，不需要重启；重启按钮留给「换了新版代码」那种情况。 */
+const CFG = { llm: null, busy: false };
+
+function cfgHint(text, kind) {
+  const el = $('cfgHint');
+  el.textContent = text || '';
+  el.className = 'cfgnote grow' + (kind ? ' ' + kind : '');
+}
+
+function cfgMark() {
+  const m = CFG.llm ? CFG.llm.mode : 'local';
+  [...$('cfgMode').children].forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+  if (!CFG.llm) return;
+  $('cfgNow').textContent = m === 'local'
+    ? `现在用：本地 · ${CFG.llm.local.model}`
+    : `现在用：线上 · ${CFG.llm.online.model}`;
+}
+
+function cfgFill(llm) {
+  CFG.llm = llm;
+  $('cfgFallback').checked = !!llm.fallback_to_online;
+  $('cfgLocalBase').value = llm.local.api_base || '';
+  $('cfgLocalModel').value = llm.local.model || '';
+  $('cfgLocalTimeout').value = llm.local.timeout || '';
+  $('cfgOnlineBase').value = llm.online.api_base || '';
+  $('cfgOnlineModel').value = llm.online.model || '';
+  $('cfgOnlineKey').value = llm.online.api_key || '';
+  $('cfgOnlineTimeout').value = llm.online.timeout || '';
+  cfgMark();
+}
+
+// 本地那段没有 Key 输入框（本机 Ollama 用不着），原值原样带回去，别把它抹掉
+function cfgGather() {
+  return {
+    mode: CFG.llm ? CFG.llm.mode : 'local',
+    fallback_to_online: $('cfgFallback').checked,
+    local: {
+      api_base: $('cfgLocalBase').value.trim(),
+      api_key: (CFG.llm && CFG.llm.local.api_key) || '',
+      model: $('cfgLocalModel').value.trim(),
+      timeout: $('cfgLocalTimeout').value.trim(),
+    },
+    online: {
+      api_base: $('cfgOnlineBase').value.trim(),
+      api_key: $('cfgOnlineKey').value.trim(),
+      model: $('cfgOnlineModel').value.trim(),
+      timeout: $('cfgOnlineTimeout').value.trim(),
+    },
+  };
+}
+
+async function cfgOpen() {
+  cfgHint('读取中…');
+  $('cfgOv').classList.add('show');
+  try {
+    cfgFill((await api('/api/config')).llm);
+    cfgHint('');
+  } catch (e) {
+    cfgHint('读不出配置：' + e.message, 'bad');
+  }
+}
+
+async function cfgSave() {
+  if (CFG.busy) return;
+  CFG.busy = true; $('cfgSave').disabled = true;
+  cfgHint('保存中…');
+  try {
+    const d = await api('/api/config', { method: 'POST', body: JSON.stringify({ llm: cfgGather() }) });
+    cfgFill(d.llm);
+    cfgHint(d.changed.length
+      ? '已保存 · 下一句用新的（不用重启）'
+      : '已保存 · 没有改动', 'ok');
+  } catch (e) {
+    cfgHint('没保存：' + e.message, 'bad');
+  } finally {
+    CFG.busy = false; $('cfgSave').disabled = false;
+  }
+}
+
+async function cfgTest() {
+  if (CFG.busy) return;
+  CFG.busy = true; $('cfgTest').disabled = true;
+  cfgHint('拿表单里这套去问一句…');
+  try {
+    const d = await api('/api/config/test', { method: 'POST', body: JSON.stringify({ llm: cfgGather() }) });
+    if (d.ok) cfgHint(`通了：${d.model} 回了「${d.reply || '（空）'}」`, 'ok');
+    else cfgHint(`不通：${d.model} → ${d.error}`, 'bad');
+  } catch (e) {
+    cfgHint('没测成：' + e.message, 'bad');
+  } finally {
+    CFG.busy = false; $('cfgTest').disabled = false;
+  }
+}
+
+async function cfgProbe() {
+  cfgHint('问 Ollama 要模型清单…');
+  try {
+    const d = await api('/api/llm/models?base=' + encodeURIComponent($('cfgLocalBase').value.trim()));
+    if (d.error) return cfgHint('列不出来：' + d.error, 'bad');
+    $('cfgModelList').innerHTML = (d.models || []).map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
+    cfgHint(d.models.length
+      ? `这台机器上装了 ${d.models.length} 个，点模型输入框就能选`
+      : '这台机器上一个模型都没装（ollama list 看看）', d.models.length ? 'ok' : 'bad');
+  } catch (e) {
+    cfgHint('列不出来：' + e.message, 'bad');
+  }
+}
+
+/* 重启：先让用户确认，再让服务在原来那个终端窗口里自己起一遍（不新开窗口）。
+   回来与否用 pid 认：老进程 pid 和 /api/ping 报的 pid 不一样 = 新进程已经接上了。 */
+function rsAsk() {
+  $('rsMsg').textContent = '服务会在原来那个终端窗口里重启（不新开窗口），端口和访问码都不变。'
+    + '正在跑的作业会被中断——等它跑完再重启更稳。';
+  $('rsYes').disabled = false;
+  $('rsOv').classList.add('show');
+  $('rsNo').focus();
+}
+
+async function rsGo() {
+  $('rsYes').disabled = true;
+  $('rsMsg').textContent = '正在重启…';
+  let pid = 0;
+  try {
+    pid = (await api('/api/restart', { method: 'POST', body: JSON.stringify({ confirm: true }) })).pid;
+  } catch (e) {
+    $('rsMsg').textContent = '没重启：' + e.message;
+    $('rsYes').disabled = false;
+    return;
+  }
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    try {
+      const r = await fetch('/api/ping', { cache: 'no-store' });
+      if (r.ok && (await r.json()).pid !== pid) { location.reload(); return; }
+    } catch (e) { /* 老进程已经关了，新进程还没起来 */ }
+  }
+  $('rsMsg').textContent = '30 秒还没回来。去看那个终端窗口：它大概报错退出了，或者端口被别人占了。';
+  $('rsYes').disabled = false;
+}
+
+$('cfgBtn').onclick = cfgOpen;
+$('cfgClose').onclick = () => $('cfgOv').classList.remove('show');
+$('cfgSave').onclick = cfgSave;
+$('cfgTest').onclick = cfgTest;
+$('cfgProbe').onclick = cfgProbe;
+$('cfgRestart').onclick = rsAsk;
+$('cfgMode').onclick = (e) => {
+  const b = e.target.closest('[data-mode]');
+  if (!b || !CFG.llm) return;
+  CFG.llm.mode = b.dataset.mode;
+  cfgMark();
+  cfgHint('选了「' + b.textContent + '」，保存后才真正换过去', '');
+};
+$('rsYes').onclick = rsGo;
+$('rsNo').onclick = () => $('rsOv').classList.remove('show');
+// 点遮罩空白处关闭；点弹窗内部不关
+['cfgOv', 'rsOv'].forEach(id => {
+  $(id).onclick = (e) => { if (e.target === $(id)) $(id).classList.remove('show'); };
+});
+
+/* 参数改了也存下来：刷新后不该退回默认值 */
+['topic', 'ratio', 'fit', 'res', 'script', 'subFont', 'coverFont', 'coverTitle',
+ 'sliceWant', 'sliceMin', 'sliceMax',
+ 'burnSubs', 'keepAudio', 'autoVoice', 'makeCover'].forEach(id => {
+  const e = $(id);
+  if (e) e.addEventListener('change', () => SESSION.save());
+});
+
+renderVideos(); renderMusic();
+loadFonts();
+SESSION.boot();
+</script>
+</body>
+</html>

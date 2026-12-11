@@ -1,0 +1,74 @@
+{
+  "ffmpeg": "./ffmpeg/ffmpeg.exe",
+  "ffprobe": "./ffmpeg/ffprobe.exe",
+  "asr": {
+    "model": "./models/faster-whisper-small",
+    "device": "cpu",
+    "compute_type": "int8",
+    "language": "zh",
+    "beam_size": 5
+  },
+  "llm": {
+    "mode": "local",
+    "fallback_to_online": true,
+    "local": {
+      "api_base": "http://192.168.1.2:11434/api/chat",
+      "api_key": "sk-local",
+      "model": "qwen3.5:9b",
+      "timeout": 300
+    },
+    "online": {
+      "api_base": "https://api.deepseek.com/v1/chat/completions",
+      "api_key": "",
+      "model": "deepseek-chat",
+      "timeout": 180
+    }
+  },
+
+  "subtitle": {
+    "font": "Microsoft YaHei",
+    "max_chars": 14,
+    "max_lines": 2,
+    "max_cue_seconds": 5.0,
+    "gap_break": 0.35,
+    "margin_ratio": 0.06
+  },
+
+  "music": {
+    "_说明": "path 留空则渲染时不加 BGM，也可渲染时用 --music 指定。bgm_offset_db 是「没人说话时音乐比人声低多少」，换歌不用手调；duck_db 是说话时在 offset 之上再压多少",
+    "path": "",
+    "bgm_offset_db": -10.0,
+    "duck_db": -8.0,
+    "loop_xfade": 0.05,
+    "max_gain_db": 24.0
+  },
+
+  "tts": {
+    "_说明": "素材没人说话时用它合成旁白。voice 是 edge-tts 的音色名，delay 是旁白晚多久进来",
+    "voice": "zh-TW-HsiaoChenNeural",
+    "delay": 0.4
+  },
+
+  "render": {
+    "crf_segment": 16,
+    "crf_final": 20,
+    "preset": "veryfast",
+    "lufs": -14.0
+  },
+
+  "cover": {
+    "_说明": "head_seconds 是封面贴到成片第一帧的时长：抖音/视频号的首帧就是封面。设 0 只出 cover.jpg，不改片子",
+    "head_seconds": 1.2
+  },
+
+  "audit": {
+    "_说明": "成片体检的判据。默认值按 5 条真实成片校准过，不是拍脑袋定的；嫌吵就把 warn 阈值放宽",
+    "duration_tolerance": 0.5,
+    "longest_segment_warn": 15.0,
+    "longest_segment_fail": 30.0,
+    "lufs_tolerance": 1.0,
+    "tp_warn_db": -0.5,
+    "cps_warn": 9.0,
+    "cps_fail": 13.0
+  }
+}

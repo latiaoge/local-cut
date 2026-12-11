@@ -1,0 +1,2447 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>时间线 · 本机剪片台</title>
+<style>
+  :root{
+    --bg:#04070c; --panel:#0a1620; --panel2:#0a1620; --line:rgba(0,229,255,.16);
+    --text:#e0f0ff; --muted:#5d7d95; --accent:#00e5ff; --accent2:#00e676;
+    --warn:#ffab00; --err:#ff3b57; --radius:12px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font:14px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  header{
+    display:flex; align-items:center; gap:12px; padding:12px 18px;
+    border-bottom:1px solid var(--line); background:#060d14; position:sticky; top:0; z-index:9;
+  }
+  header h1{font-size:15px; margin:0; font-weight:650; min-width:0; max-width:38vw;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  header .tag{font-size:11px; color:var(--muted); border:1px solid var(--line);
+    padding:2px 8px; border-radius:999px; white-space:nowrap; flex:none}
+  header .spacer{flex:1}
+  /* 作业路径可能很长，别把右上角的按钮挤出去 */
+  #hint{max-width:26vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:none}
+  /* 窄窗口先把路径藏了：它在浏览器地址栏和「工程」面板里都有 */
+  @media (max-width:1150px){ #hint{display:none} header h1{max-width:46vw} }
+  a { color:var(--accent); text-decoration:none }
+
+  button{
+    font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line);
+    border-radius:9px; padding:6px 11px; cursor:pointer; transition:.15s; white-space:nowrap;
+  }
+  button:hover{border-color:rgba(0,229,255,.30); background:rgba(0,229,255,.10)}
+  button.tiny{padding:3px 8px; font-size:12px; border-radius:7px}
+  button.primary{background:rgba(0,229,255,.10); border-color:rgba(0,229,255,.30)}
+  button.primary:hover{background:rgba(0,229,255,.20)}
+  button:disabled{opacity:.4; cursor:not-allowed}
+  button:disabled:hover{border-color:var(--line); background:var(--panel2)}
+  input[type=text],input[type=number]{
+    font:inherit; color:var(--text); background:#060d14; border:1px solid var(--line);
+    border-radius:9px; padding:8px 11px; outline:none; width:100%;
+  }
+  input[type=number]{padding:5px 7px; font-size:12px}
+  input[type=text]:focus,input[type=number]:focus{border-color:rgba(0,229,255,.45)}
+
+  /* 布局：左「素材库」、中「预览」、右「参数」、下「时间线」——剪映就是这个骨架。
+     素材库是 P9 加的：以前只能从出片页的弹窗里挑素材，编辑时想加一段 B-roll
+     得先跑出去再回来。 */
+  body{display:flex; flex-direction:column; height:100vh; overflow:hidden}
+  main{flex:1; min-height:0; display:grid;
+    grid-template-columns:clamp(212px,19vw,286px) minmax(0,1fr) 300px}
+  /* 收起素材库：把第一列压成 0，预览区顺手变宽 */
+  body.nomed main{grid-template-columns:0 minmax(0,1fr) 300px}
+  body.nomed #mediaCol{display:none}
+  @media (max-width:900px){
+    /* 窄屏先砍两边的栏：预览和时间线才是非看不可的 */
+    main{grid-template-columns:1fr} #inspector{display:none} .rp{right:16px}
+    #mediaCol{display:none} body.nomed main{grid-template-columns:1fr}
+  }
+  #previewCol{min-width:0; min-height:0; display:flex; flex-direction:column; gap:8px; padding:12px 12px 6px}
+  body.picking #playerWrap,body.picking #inspector,body.picking #tlPanel,
+  body.picking #mediaCol{display:none}
+  #inspector{border-left:1px solid var(--line); background:var(--panel); overflow-y:auto; padding:12px}
+  #inspector .sec + .sec{margin-top:12px; padding-top:12px; border-top:1px solid var(--line)}
+  .panel{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:12px}
+  .panel h2,#inspector h2{font-size:12px; color:var(--muted); margin:0 0 10px; font-weight:600}
+
+  /* ---------- 素材库（左上角那一栏） ---------- */
+  #mediaCol{display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line);
+    background:var(--panel)}
+  #mediaCol .mHead{display:flex; align-items:center; gap:6px; padding:10px 10px 9px;
+    border-bottom:1px solid var(--line)}
+  #mediaCol .mHead b{font-size:12.5px}
+  #mediaCol .mHead .spacer{flex:1}
+  .mSearch{display:flex; gap:6px; padding:8px 10px 7px}
+  .mSearch input{padding:5px 9px; font-size:12px}
+  .mGrid{flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:2px 10px 10px;
+    display:grid; grid-template-columns:repeat(auto-fill,minmax(96px,1fr));
+    gap:8px; align-content:start}
+  .mcard{position:relative; border:1px solid var(--line); border-radius:9px; overflow:hidden;
+    background:var(--panel2); cursor:grab}
+  .mcard:hover{border-color:rgba(0,229,255,.34)}
+  .mcard.gone{opacity:.42; cursor:not-allowed}
+  .mcard.dragging{opacity:.45}
+  .mcard .mth{aspect-ratio:16/10; background:#050b12; display:grid; place-items:center;
+    overflow:hidden}
+  .mcard .mth img{width:100%; height:100%; object-fit:cover; display:block}
+  .mcard .mth span{font-size:10px; color:var(--muted); padding:0 6px; text-align:center;
+    line-height:1.3}
+  .mcard .mn{padding:4px 6px 0; font-size:11px; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap}
+  .mcard .md{font-size:10px; color:var(--muted); padding:0 6px 5px;
+    font-variant-numeric:tabular-nums; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap}
+  /* 加号只在悬停时露出来：常驻会让缩略图变成一片按钮 */
+  .mcard .madd{position:absolute; right:4px; top:4px; width:22px; height:22px; padding:0;
+    border-radius:50%; font-size:14px; line-height:1; display:none; align-items:center;
+    justify-content:center; background:rgba(16,21,29,.9); border:1px solid rgba(0,229,255,.45);
+    color:#d9f6ff}
+  .mcard:hover .madd{display:flex}
+  .mcard .madd:hover{background:var(--accent); border-color:#8ff2ff; color:#fff}
+  .mEmpty{grid-column:1/-1; color:var(--muted); font-size:12px; line-height:1.6; padding:12px 4px}
+  .mFoot{padding:7px 10px 9px; border-top:1px solid var(--line); font-size:11px;
+    color:var(--muted); line-height:1.5; min-height:16px}
+
+  /* 导入浮层：浏览器拿不到本地文件的真实路径，所以自己做个小目录浏览器 */
+  .imp{position:fixed; left:50%; top:11vh; transform:translateX(-50%); width:min(600px,92vw);
+    max-height:74vh; z-index:40; background:var(--panel); border:1px solid rgba(0,229,255,.32);
+    border-radius:12px; box-shadow:0 16px 44px rgba(0,0,0,.55); display:flex;
+    flex-direction:column; overflow:hidden}
+  .impHead{display:flex; align-items:center; gap:8px; padding:10px 12px;
+    border-bottom:1px solid var(--line)}
+  .impHead b{font-size:13px}
+  .impHead .spacer{flex:1}
+  .impPath{display:flex; gap:6px; padding:9px 12px 4px}
+  .impPath input{font-size:12px; padding:6px 9px}
+  .impList{flex:1; min-height:0; overflow:auto; padding:4px 12px 12px}
+  .impRow{display:flex; align-items:center; gap:8px; padding:6px 8px; border-radius:7px;
+    font-size:12.5px; cursor:pointer}
+  .impRow:hover{background:rgba(0,229,255,.10)}
+  .impRow .ic{width:12px; color:var(--muted); flex:none}
+  .impRow.dir .ic{color:var(--accent)}
+  .impRow .nmx{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .impRow .sz{margin-left:auto; color:var(--muted); font-size:11px; flex:none}
+  .impMsg{color:var(--muted); font-size:12px; padding:8px 8px}
+  /* 窄屏藏掉素材库。这条必须写在 #mediaCol{display:flex} 之后——同一个 id 选择器，
+     后来居上，写在前面会被上面那条 flex 盖掉（真的踩过）。 */
+  @media (max-width:900px){ #mediaCol{display:none} }
+  .muted{color:var(--muted)}
+  .mono{font-variant-numeric:tabular-nums; font-family:ui-monospace,Consolas,monospace}
+
+  /* AI 一句话改：只显示最后一轮结果，不做聊天气泡——历史只喂给模型 */
+  #aiText{width:100%; resize:vertical; min-height:52px; font:inherit; font-size:12px;
+    line-height:1.5; color:var(--text); background:#060d14; border:1px solid var(--line);
+    border-radius:9px; padding:7px 9px; outline:none; display:block}
+  #aiText:focus{border-color:rgba(0,229,255,.45)}
+  /* 选中项提示：让用户知道「这句」说的是哪一句，不然 AI 的指代无从判断 */
+  .aiSel{font-size:11px; line-height:1.4; margin-bottom:5px}
+  .aiSel.on{color:#7fd9ff}
+  .aiRow{display:flex; align-items:center; gap:8px; margin-top:6px}
+  .aiRow .muted{flex:1; font-size:11px; line-height:1.4}
+  .aiOut{margin-top:8px; font-size:12px; line-height:1.55}
+  .aiOut:empty{display:none}
+  .aiOut .say{color:#c8e2f2}
+  .aiOut .op{color:var(--muted); font-size:11px; padding-left:10px; position:relative}
+  .aiOut .op::before{content:"·"; position:absolute; left:2px; color:var(--accent)}
+  .aiOut .diffs{display:grid; grid-template-columns:auto 1fr; gap:2px 8px; margin:6px 0;
+    font-size:11px; padding:6px 8px; background:#060d14; border:1px solid var(--line);
+    border-radius:7px}
+  .aiOut .diffs .k{color:var(--muted)}
+  .aiOut .diffs .v{font-variant-numeric:tabular-nums; overflow:hidden; text-overflow:ellipsis}
+  .aiOut .btns{display:flex; gap:6px; margin-top:7px}
+  .aiOut .bad{color:var(--err)}
+
+  /* video 必须绝对定位：让它参与布局时，竖屏片 1280 的原生高会把整页撑到屏幕外 */
+  #playerWrap{flex:1; min-height:0; position:relative; background:#000; border-radius:10px;
+    overflow:hidden; border:1px solid var(--line)}
+  video{position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000}
+  #clock{display:flex; gap:10px; align-items:center; font-size:12px; padding:0 2px}
+  #clock .bar{flex:1; height:4px; background:#060d14; border-radius:2px; overflow:hidden}
+  #clock .bar i{display:block; height:100%; width:0; background:var(--accent)}
+
+  /* 时间线区：固定高度、横跨整页，跟剪映一样贴着底边 */
+  #tlPanel{flex:none; height:clamp(220px,38vh,360px); border-top:1px solid var(--line);
+    background:#071019; padding:8px 14px 8px; display:flex; flex-direction:column; min-height:0}
+  /* 唯一的滚动容器：横竖都在这里滚，轨道头用 sticky 钉在左边 */
+  #tl{flex:1; min-height:0; overflow:auto; position:relative; user-select:none;
+    scrollbar-width:thin; scrollbar-color:rgba(0,229,255,.30) transparent}
+  #tl::-webkit-scrollbar{height:9px; width:9px}
+  #tl::-webkit-scrollbar-thumb{background:rgba(0,229,255,.30); border-radius:5px}
+  #tl::-webkit-scrollbar-track{background:transparent}
+  .tlInner{position:relative; width:max-content; min-width:100%; padding-bottom:4px}
+  #tlPanel .tltitle{font-size:13px; font-weight:600; margin-right:8px; max-width:34vw;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+
+  /* 工具条：剪映那样，操作图标成组、缩放控件靠右 */
+  #tlPanel .bar{margin-bottom:6px; gap:6px; flex-wrap:nowrap}
+  .tlb{display:flex; align-items:center; gap:1px; background:#060d14;
+    border:1px solid var(--line); border-radius:9px; padding:2px; flex:none}
+  .tlb button{background:transparent; border:0; padding:5px 8px; border-radius:7px;
+    line-height:1; display:flex; align-items:center; gap:5px; font-size:12px; color:#b8d4e4}
+  .tlb button:hover:not(:disabled){background:rgba(0,229,255,.10); color:var(--text)}
+  .tlb button:disabled{opacity:.35; cursor:not-allowed; background:transparent}
+  .tlb .sep{width:1px; height:16px; background:var(--line); margin:0 3px; flex:none}
+  .tlb svg{width:14px; height:14px; flex:none}
+  .zoom{display:flex; align-items:center; gap:5px; flex:none; margin-left:2px;
+    padding-left:8px; border-left:1px solid var(--line)}
+  .zoom button{padding:3px 7px; font-size:13px; line-height:1; background:transparent; border:0}
+  .zoom button:hover{background:rgba(0,229,255,.10)}
+  .zoom input[type=range]{width:104px; accent-color:var(--accent); height:3px; cursor:pointer}
+  .zoom .pctv{font-size:11px; color:var(--muted); width:42px; text-align:right;
+    font-variant-numeric:tabular-nums}
+  /* 窄窗口：工具条允许换行，别把缩放控件挤出屏幕 */
+  @media (max-width:1200px){
+    #tlPanel .bar{flex-wrap:wrap}
+    #tlPanel .bar .spacer{display:none}
+  }
+
+  /* 体检式对照条 */
+  .facts{display:grid; grid-template-columns:auto 1fr; gap:4px 10px; margin-top:12px; font-size:12px}
+  .facts .k{color:var(--muted)}
+  .ok{color:var(--accent2)}
+  .bad{color:var(--err)}
+  .warn{color:var(--warn)}
+
+  /* 工具条 */
+  .bar{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px}
+  .bar .spacer{flex:1}
+  .bar .sep{width:1px; height:20px; background:var(--line); margin:0 2px}
+  .chk{display:flex; align-items:center; gap:5px; font-size:12px; color:var(--muted);
+    cursor:pointer; white-space:nowrap}
+  .badge{font-size:11px; padding:2px 7px; border-radius:999px; border:1px solid rgba(255,171,0,.45);
+    color:var(--warn); background:rgba(255,171,0,.12); white-space:nowrap; flex:none}
+
+  /* 时间线 */
+  .tl{position:relative; user-select:none}
+  /* 刻度尺：宽度由 JS 按「秒数 × 每秒像素」给，跟轨道内容同宽 */
+  .ruler{position:relative; height:22px; margin-left:66px; border-bottom:1px solid var(--line);
+    margin-bottom:2px; cursor:ew-resize}
+  .ruler span{position:absolute; top:0; font-size:10px; color:var(--muted); transform:translateX(-50%)}
+  .ruler span::after{content:""; position:absolute; left:50%; top:15px; width:1px; height:6px; background:var(--line)}
+  .track{display:flex; align-items:stretch; margin-bottom:6px; min-height:44px}
+  .track:last-child{margin-bottom:0}
+  /* 轨道头钉在左边，横向滚动时不动（剪映就是这样） */
+  .tname{
+    position:sticky; left:0; z-index:5; background:#071019; width:66px; flex:none;
+    font-size:11px; color:var(--muted); display:flex; align-items:center;
+    gap:4px; padding-right:6px; border-right:1px solid var(--line);
+  }
+  .tname .lbl{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  /* 字幕轨要放下一对撤销按钮，66px 一行放不下，改成上下两行 */
+  .tname.withmini{flex-direction:column; align-items:flex-start; justify-content:center; gap:2px}
+  .tname.withmini .lbl{width:100%}
+  .lane{
+    position:relative; flex:none; background:#060d14; border:1px solid var(--line);
+    border-radius:8px; min-height:44px; overflow:hidden;
+  }
+  .lane.video{min-height:58px}
+  .tracks{position:relative}
+  /* 播放头：能抓能拖，抓的是顶部那个小方块 */
+  #playhead{
+    position:absolute; top:0; bottom:0; width:2px; background:#ff3b57;
+    left:66px; z-index:4; pointer-events:none; box-shadow:0 0 8px rgba(255,77,79,.55)
+  }
+  #playhead::before{
+    content:""; position:absolute; top:-1px; left:-6px; width:14px; height:10px;
+    background:#ff3b57; border-radius:2px 2px 6px 6px; pointer-events:none;
+  }
+  /* 播放头的命中区：2px 的线抓不住，给一个 18×16 的透明块盖在头顶上 */
+  #phGrip{position:absolute; top:-2px; left:-8px; width:18px; height:16px;
+    background:transparent; cursor:ew-resize; pointer-events:auto; border-radius:4px}
+  /* 拖动播放头时的时间气泡 */
+  #scrubTip{position:absolute; z-index:20; display:none; transform:translateX(-50%);
+    background:#060d14; border:1px solid rgba(0,229,255,.30); color:#e0f0ff; font-size:11px;
+    padding:2px 7px; border-radius:5px; pointer-events:none; white-space:nowrap;
+    font-variant-numeric:tabular-nums}
+  #marker{position:absolute; top:0; bottom:0; width:2px; background:var(--accent2);
+    display:none; z-index:6; pointer-events:none}
+
+  .clip{
+    position:absolute; top:3px; bottom:3px; border-radius:6px; cursor:pointer;
+    border:1px solid rgba(0,229,255,.22); background:linear-gradient(180deg,#0d2430,#08161e);
+    overflow:hidden; min-width:3px; transition:border-color .12s, box-shadow .12s;
+  }
+  .clip:hover{border-color:rgba(0,229,255,.50)}
+  .clip.on{border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) inset}
+  .clip.drag{opacity:.4}
+  .clip .cap{
+    position:absolute; inset:0; padding:4px 6px; font-size:11px; color:#e0f0ff;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    background:linear-gradient(180deg,rgba(10,12,16,.25),rgba(10,12,16,.8));
+    text-shadow:0 1px 2px rgba(0,0,0,.9);
+  }
+  .clip .th{
+    position:absolute; inset:0; background-size:auto 100%; background-repeat:repeat-x;
+    opacity:.9; filter:brightness(1.25) contrast(1.05);
+  }
+  /* 裁边手柄：视觉上细，命中区 10px（细了拖不住） */
+  .clip .h{position:absolute; top:0; bottom:0; width:10px; z-index:3; cursor:ew-resize;
+    background:transparent; transition:background .12s}
+  .clip .h.l{left:0; border-radius:6px 0 0 6px}
+  .clip .h.r{right:0; border-radius:0 6px 6px 0}
+  .clip:hover .h{background:rgba(91,140,255,.35)}
+  .clip .h::after{content:""; position:absolute; top:50%; left:50%; width:2px; height:16px;
+    margin:-8px 0 0 -1px; background:#bff3ff; opacity:.5; border-radius:1px}
+  .clip.voice{background:linear-gradient(180deg,#0b2b33,#071c22); border-color:rgba(34,211,238,.35)}
+  /* 从素材库插进来的段：左边一道蓝边，一眼看出它不是原片 */
+  .clip.ext{border-left:3px solid #22d3ee}
+  .clip.sub{background:linear-gradient(180deg,#241f38,#171326); border-color:#3a3160}
+  .clip.sub.off{opacity:.45; border-style:dashed}
+  /* 音频轨：绿色系，跟画面/字幕/旁白都不撞色。没有缩略图，靠色块和区间文字认 */
+  .clip.aud{background:linear-gradient(180deg,#0f2a1e,#0a1c14); border-color:#24614a}
+  .clip.aud .cap{color:#8ff0b8}
+  .mcard .mth.aud{background:#0a1c14; color:#6fd79f; font-size:11px; letter-spacing:1px}
+  /* 双击字幕原地改字：输入框压在块上，最短 160px，窄块也点得准 */
+  .clip.editing{z-index:8; overflow:visible}
+  .clip .ce{position:absolute; top:1px; left:0; z-index:6; min-width:170px; max-width:460px;
+    height:calc(100% - 2px); font:inherit; font-size:12px; color:var(--text);
+    background:#060d14; border:1px solid var(--accent); border-radius:5px; padding:0 6px;
+    outline:none; box-shadow:0 4px 14px rgba(0,0,0,.6)}
+  /* 快捷键说明：默认收起，省出时间线高度 */
+  #plHint{font-size:11px; margin-top:3px; line-height:1.5; color:var(--muted)}
+  #plHint .more{display:none}
+  #plHint.open .more{display:block}
+  #plHint .tg{cursor:pointer; color:#5d7d95; user-select:none}
+  #plHint .tg:hover{color:#86a9bd}
+  /* 转场带：盖在切点两侧，纯提示，不挡拖拽（pointer-events:none） */
+  .trans{
+    position:absolute; top:2px; bottom:2px; pointer-events:none; z-index:4;
+    background:repeating-linear-gradient(90deg,rgba(255,255,255,.55) 0 1px,
+      rgba(120,150,220,.18) 1px 4px);
+    border-left:1px solid rgba(200,216,255,.5); border-right:1px solid rgba(200,216,255,.5);
+    border-radius:3px;
+  }
+  /* 字幕轨自带的撤销：视频轨和字幕轨是两个独立的撤销栈，不能合成一个按钮 */
+  .tname .mini{display:flex; gap:2px}
+  .tname .mini button{padding:0 4px; font-size:11px; line-height:16px; border-radius:5px}
+
+  /* 选中片段的操作区 */
+  .ops{display:flex; gap:6px; flex-wrap:wrap; margin-top:10px}
+  .rowio{display:grid; grid-template-columns:auto 1fr auto 1fr auto; gap:6px; align-items:center;
+    margin-top:10px; font-size:12px}
+  /* 标签不许断行：grid 的 auto 列会被滑块/输入框挤到「一列一个字」，
+     「音量」变成上下两行，看着像排版坏了 */
+  .rowio > span{white-space:nowrap}
+
+  /* 选作业 */
+  .jobs{display:flex; flex-direction:column; gap:8px; margin-top:12px}
+  .job{display:flex; gap:10px; align-items:center; background:#060d14; border:1px solid var(--line);
+    border-radius:10px; padding:9px 11px}
+  .job .nm{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .job .meta{color:var(--muted); font-size:11px; white-space:nowrap}
+  .empty{border:1px dashed var(--line); border-radius:10px; padding:16px; text-align:center;
+    color:var(--muted); font-size:13px}
+  .err{color:var(--err); font-size:13px; margin-top:10px}
+  .note{color:var(--warn); font-size:12px; margin-top:8px}
+
+  /* 主操作：出成片（剪映的「导出」就长这样，一颗显眼的按钮） */
+  button.go{background:rgba(0,229,255,.22); border-color:rgba(0,229,255,.70); font-weight:600; padding:7px 16px; border-radius:9px}
+  button.go:hover{background:rgba(0,229,255,.32)}
+  button.go:disabled{background:rgba(0,229,255,.10); border-color:rgba(0,229,255,.30)}
+
+  /* 出片进度卡片：浮在预览区右下角（右栏左边），不压时间线也不压工程信息 */
+  .rp{position:fixed; right:calc(300px + 16px); bottom:calc(clamp(196px,34vh,330px) + 10px);
+    width:344px; z-index:30;
+    background:var(--panel); border:1px solid rgba(0,229,255,.32); border-radius:12px;
+    box-shadow:0 12px 32px rgba(0,0,0,.45); display:flex; flex-direction:column; overflow:hidden}
+  .rpHead{display:flex; align-items:center; gap:8px; padding:9px 12px; border-bottom:1px solid var(--line)}
+  .rpHead b{font-size:13px}
+  .rpBarWrap{height:3px; background:#060d14}
+  .rpBarWrap i{display:block; height:100%; width:0; background:var(--accent2); transition:width .3s}
+  .rpSteps{padding:8px 12px 4px; display:flex; flex-direction:column; gap:5px; font-size:12px}
+  .rpSteps .st{display:flex; align-items:center; gap:7px; color:var(--muted)}
+  .rpSteps .st.running{color:var(--text)}
+  .rpSteps .st.done{color:var(--accent2)}
+  .rpSteps .st.failed{color:var(--err)}
+  .rpSteps .dot{width:6px; height:6px; border-radius:50%; background:currentColor; flex:none}
+  .rpLog{margin:0; padding:6px 12px 10px; max-height:72px; overflow:auto; font-size:11px;
+    line-height:1.5; color:#5d7d95; white-space:pre-wrap; word-break:break-all;
+    font-family:ui-monospace,Consolas,monospace}
+  .rpFoot{display:flex; align-items:center; gap:6px; padding:8px 12px; border-top:1px solid var(--line)}
+  .rpFoot .spacer{flex:1}
+
+  /* ===== P16：HUD 视觉层（跟首页同一套）=====
+     首页是「指令台」：近黑底 + 坐标网格 + 青色细描边 + 直角 + 切角面板 + 等宽字标签。
+     这页原来是「深灰底 + 蓝紫色 + 大圆角」，两页放一起像两个软件。
+     这一层只改长相，不动布局与交互：变量重定义 → 上面把硬编码的灰蓝逐个换成同一套色
+     → 这里再把顶栏、按钮、面板、时间线逐个对齐。 */
+  :root{
+    --void:#04070c; --bg:#04070c;
+    --panel:rgba(9,17,25,.86); --panel2:#0a1620;
+    --line:rgba(0,229,255,.16); --line2:rgba(0,229,255,.42);
+    --text:#e0f0ff; --muted:#5d7d95; --dim:#3a5468;
+    --accent:#00e5ff; --accent2:#00e676; --teal:#22d3ee;
+    --warn:#ffab00; --err:#ff3b57; --green:#00e676;
+    --radius:2px;
+    --mono:ui-monospace,"JetBrains Mono",Consolas,"Cascadia Mono",monospace;
+    --ui:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  }
+  body{background:var(--bg); color:var(--text); font:13.5px/1.55 var(--ui)}
+  /* 网格从顶部往下淡出、全屏扫描线：参数抄首页，两页滚起来才是同一个房间 */
+  body::before{
+    content:""; position:fixed; inset:0; z-index:0; pointer-events:none;
+    background-image:
+      linear-gradient(rgba(0,229,255,.05) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(0,229,255,.05) 1px,transparent 1px);
+    background-size:40px 40px,40px 40px;
+    -webkit-mask-image:radial-gradient(120% 90% at 50% 0,#000 35%,transparent 100%);
+    mask-image:radial-gradient(120% 90% at 50% 0,#000 35%,transparent 100%);
+  }
+  body::after{
+    content:""; position:fixed; inset:0; z-index:5; pointer-events:none;
+    background:repeating-linear-gradient(180deg,rgba(0,229,255,.035) 0 1px,transparent 1px 4px);
+    opacity:.6;
+  }
+  main{position:relative; z-index:1}
+
+  /* ---------- 顶栏：和首页同高同料，左边同名 ---------- */
+  header{
+    height:58px; padding:0 18px; gap:12px;
+    background:linear-gradient(180deg,rgba(6,16,24,.97),rgba(4,9,14,.92));
+    border-bottom:1px solid var(--line2);
+    box-shadow:0 0 0 1px rgba(0,229,255,.06) inset,0 10px 30px -18px rgba(0,229,255,.4);
+  }
+  header h1{
+    margin:0; flex:none; display:flex; align-items:center; gap:9px;
+    font-size:inherit; white-space:nowrap; text-shadow:0 0 14px rgba(0,229,255,.35);
+  }
+  header h1::before{
+    content:""; width:9px; height:9px; background:var(--accent); flex:none;
+    clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+    box-shadow:0 0 10px var(--accent);
+  }
+  header h1 .brand{display:flex; flex-direction:column; gap:3px; min-width:0}
+  header h1 .nm{font:700 13px/1 var(--mono); letter-spacing:.18em; color:#dff7ff}
+  header h1 .sub{font:600 9px/1 var(--mono); letter-spacing:.16em; color:var(--muted);
+    text-transform:uppercase}
+  /* 当前工程名：单独一颗方块，不跟左边软件名抢位置，长了就截断 */
+  /* 窄窗口先挤这颗（工程名可以截断），软件名和按钮不截 */
+  header .proj{
+    font:600 11px/1 var(--mono); letter-spacing:.06em; color:#cfe8f7; flex:0 1 auto; min-width:64px;
+    background:rgba(0,229,255,.05); border:1px solid var(--line); padding:6px 9px;
+    max-width:22vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  }
+  header .proj b{font-weight:600}
+  header .tag{
+    font:600 10px/1 var(--mono); letter-spacing:.14em; text-transform:uppercase;
+    color:var(--muted); border:1px solid var(--line); padding:5px 8px;
+    border-radius:0; background:transparent;
+  }
+  #hint{font:10.5px/1 var(--mono); letter-spacing:.04em; color:var(--dim)}
+  /* 顶栏本来就比首页多四个编辑按钮。窄窗口依次让出：英文副标 → 「可编辑」状态 →
+     折成两行（跟首页 ≤720 的处理一致）。软件名和主操作永远不截。 */
+  @media (max-width:1000px){ header h1 .sub{display:none} }
+  @media (max-width:860px){ header #modeTag{display:none} }
+  @media (max-width:760px){
+    header{height:auto; padding:9px 12px; flex-wrap:wrap; gap:8px 10px}
+    header h1 .nm{font-size:11px; letter-spacing:.12em}
+    header .proj{max-width:none; flex:1 1 auto}
+  }
+
+  /* ---------- 按钮：直角、青色描边、发光只在内侧 ---------- */
+  button{
+    font:inherit; font-size:12px; color:#cfe8f7; background:rgba(0,229,255,.05);
+    border:1px solid rgba(0,229,255,.24); border-radius:2px; padding:6px 11px;
+    transition:background .15s, border-color .15s, box-shadow .15s, color .15s;
+  }
+  button:hover{border-color:rgba(0,229,255,.62); background:rgba(0,229,255,.1);
+    box-shadow:inset 0 0 14px rgba(0,229,255,.12)}
+  button:active{box-shadow:inset 0 0 20px rgba(0,229,255,.32)}
+  button.tiny{padding:4px 7px; font:11px var(--mono); letter-spacing:.06em; border-radius:2px}
+  button:disabled{opacity:.38; cursor:not-allowed}
+  /* 主操作「出成片」= 首页那颗 primary：青色渐变 + 扫光，一眼能找到 */
+  button.go{
+    position:relative; overflow:hidden; color:#e8fbff; font-weight:700; font-size:12px;
+    letter-spacing:.14em; text-transform:uppercase; padding:7px 16px; border-radius:2px;
+    border-color:rgba(0,229,255,.7);
+    background:linear-gradient(180deg,rgba(0,229,255,.22),rgba(0,229,255,.07));
+    box-shadow:0 0 18px rgba(0,229,255,.2), inset 0 0 14px rgba(0,229,255,.12);
+  }
+  button.go::after{
+    content:""; position:absolute; top:0; bottom:0; left:-45%; width:45%;
+    background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);
+    animation:sweep 1.8s linear infinite;
+  }
+  button.go:hover{background:linear-gradient(180deg,rgba(0,229,255,.32),rgba(0,229,255,.12))}
+  button.go:disabled{background:rgba(0,229,255,.08); border-color:rgba(0,229,255,.3)}
+  button.go:disabled::after{animation:none}
+  @keyframes sweep{0%{left:-45%}100%{left:100%}}
+  /* 「控制台」是回首页的跳转，不是编辑动作：用首页那个下划线 + 箭头长得一样 */
+  .launch{
+    font:600 11px/1 var(--mono); letter-spacing:.1em; padding:7px 9px;
+    display:inline-flex; align-items:center; gap:5px; text-decoration:none;
+    white-space:nowrap; flex:none; color:var(--accent); background:rgba(0,229,255,.04);
+    border-bottom:1px solid rgba(0,229,255,.4);
+    transition:background .15s, color .15s, border-color .15s;
+  }
+  .launch:hover{background:rgba(0,229,255,.12); color:#eafcff; border-bottom-color:var(--accent)}
+
+  input[type=text], input[type=number], #aiText{
+    background:#060d14; border:1px solid var(--line); border-radius:2px; color:var(--text);
+  }
+  input[type=text]:focus, input[type=number]:focus, #aiText:focus{
+    border-color:var(--line2); box-shadow:inset 0 0 12px rgba(0,229,255,.12);
+  }
+
+  /* ---------- 面板：切角 + 两个角标，跟首页的 .panel 一样 ---------- */
+  .panel{
+    background:var(--panel); border:1px solid var(--line); border-radius:0;
+    padding:12px 14px 14px; position:relative;
+    clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px));
+  }
+  .panel h2, #inspector h2{
+    font:600 10px/1.3 var(--mono); letter-spacing:.16em; text-transform:uppercase;
+    color:var(--muted); margin:0 0 10px; padding-bottom:8px;
+    border-bottom:1px solid rgba(0,229,255,.12);
+  }
+  #inspector{background:rgba(7,12,18,.9); border-left:1px solid var(--line)}
+  /* 选作业这一步左右两栏都收起了，网格却还是三列，面板被塞进第一列（270px 左右），
+     长路径直接溢出。这一步应该整幅宽 */
+  body.picking main{grid-template-columns:minmax(0,1fr)}
+  #inspector .sec + .sec{border-top:1px solid var(--line)}
+
+  #mediaCol{background:rgba(7,12,18,.9); border-right:1px solid var(--line)}
+  #mediaCol .mHead{border-bottom:1px solid var(--line)}
+  #mediaCol .mHead b{font:600 10px/1 var(--mono); letter-spacing:.16em;
+    text-transform:uppercase; color:var(--muted)}
+  .mcard{border-radius:2px; background:#0a1620}
+  .mcard:hover{border-color:rgba(0,229,255,.5)}
+  .mcard .madd{border-radius:2px}
+  .mFoot{border-top:1px solid var(--line)}
+
+  #playerWrap{border-radius:0; border:1px solid var(--line2)}
+  #clock .bar{background:#060d14; border-radius:0}
+  #clock .bar i{background:var(--accent)}
+
+  /* ---------- 时间线：底子和首页监视框一个色，块都收成直角 ---------- */
+  #tlPanel{background:rgba(6,16,24,.92); border-top:1px solid var(--line2)}
+  #tlPanel .tltitle{font:600 11px/1 var(--mono); letter-spacing:.12em;
+    text-transform:uppercase; color:var(--muted)}
+  .tlb{background:#060d14; border:1px solid var(--line); border-radius:2px}
+  .tlb button{border-radius:0; color:#b8d4e4}
+  .tlb button:hover:not(:disabled){background:rgba(0,229,255,.1); color:var(--text)}
+  .tlb .sep{background:var(--line)}
+  .zoom button{border-radius:0}
+  .zoom input[type=range]{accent-color:var(--accent)}
+  .ruler{border-bottom:1px solid var(--line)}
+  .ruler span{font-family:var(--mono); font-size:9.5px}
+  .tname{background:#071019; border-right:1px solid var(--line);
+    font:10px/1.2 var(--mono); letter-spacing:.04em}
+  .tname .mini button{border-radius:2px}
+  .lane{background:#060d14; border:1px solid var(--line); border-radius:2px}
+  .clip{border-radius:2px; background:linear-gradient(180deg,#12303d,#0a1b24);
+    border-color:rgba(0,229,255,.28)}
+  .clip.on{box-shadow:0 0 0 1px var(--accent) inset, 0 0 14px rgba(0,229,255,.25)}
+  .clip .h.l{border-radius:2px 0 0 2px}
+  .clip .h.r{border-radius:0 2px 2px 0}
+  .clip:hover .h{background:rgba(0,229,255,.35)}
+  .clip .ce{border-radius:2px; background:#060d14}
+  .trans{border-radius:2px}
+  #scrubTip{border-radius:2px; background:#060d14; border:1px solid var(--line2);
+    font-family:var(--mono)}
+  #phGrip{border-radius:2px}
+
+  /* ---------- 悬浮卡片 / 弹层：切角，别再用 12px 圆角 ---------- */
+  .imp{
+    border-radius:0; border:1px solid var(--line2);
+    background:rgba(9,17,25,.98); box-shadow:0 0 0 1px rgba(0,229,255,.08) inset,
+      0 18px 60px -20px rgba(0,229,255,.35), 0 18px 44px rgba(0,0,0,.6);
+    clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));
+  }
+  .impHead{border-bottom:1px solid var(--line)}
+  .impHead b{font:600 11px/1 var(--mono); letter-spacing:.14em; text-transform:uppercase;
+    color:var(--muted)}
+  .impRow{border-radius:2px}
+  .impRow:hover{background:rgba(0,229,255,.1)}
+  .rp{
+    border-radius:0; border:1px solid var(--line2); background:rgba(9,17,25,.98);
+    box-shadow:0 0 0 1px rgba(0,229,255,.08) inset, 0 16px 44px -18px rgba(0,229,255,.3);
+    clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px));
+  }
+  .rpHead{border-bottom:1px solid var(--line)}
+  .rpHead b{font:600 11px/1 var(--mono); letter-spacing:.14em; color:var(--text)}
+  .rpLog{font-family:var(--mono); color:var(--dim)}
+  .job{border-radius:2px; background:#060d14}
+  .empty{border-radius:2px}
+  .badge{border-radius:0}
+</style>
+</head>
+<body>
+<header>
+  <h1 title="本机剪片台 · LOCAL CUT"><span class="brand"><span class="nm">本机剪片台</span><span class="sub">LOCAL CUT · 时间线</span></span></h1>
+  <span class="proj" title="当前作业"><b id="projName">未选作业</b></span>
+  <span class="tag" id="modeTag">可编辑</span>
+  <span class="spacer"></span>
+  <span class="muted mono" id="hint"></span>
+  <button class="tiny" id="btnMed" title="显示/收起左边的素材库（[）">◧ 素材</button>
+  <button class="tiny" id="btnSwitch" title="回到作业列表，换一个工程">换作业</button>
+  <button class="tiny" id="btnUndo" disabled title="撤销">↶</button>
+  <button class="tiny" id="btnRedo" disabled title="重做">↷</button>
+  <button class="tiny" id="btnExport" title="只写 edl.json / subs.json，不出片">只导出 edl</button>
+  <button class="go" id="btnRender">出成片</button>
+  <a class="launch" id="btnHome" href="/" title="回到控制台（本机剪片台首页）">控制台</a>
+</header>
+
+<main>
+  <aside id="mediaCol">
+    <div class="mHead">
+      <b>素材库</b>
+      <span class="spacer"></span>
+      <button class="tiny" id="btnImport" title="把磁盘上的视频登记进素材库">导入</button>
+      <button class="tiny" id="btnMedHide" title="收起素材库（[）">«</button>
+    </div>
+    <div class="mSearch">
+      <input type="text" id="libQ" placeholder="搜素材名">
+      <button class="tiny" id="libReload" title="重新读一遍素材库">↻</button>
+    </div>
+    <div class="mGrid" id="libGrid"></div>
+    <div class="mFoot" id="libFoot">点缩略图右上角的「＋」插到播放头，或者把卡片拖到视频轨。</div>
+  </aside>
+
+  <section id="previewCol">
+    <div id="playerWrap"><video id="v" controls playsinline preload="metadata"></video></div>
+    <div id="clock">
+      <span class="mono" id="tcur">0.00</span>
+      <span class="bar"><i id="tbar"></i></span>
+      <span class="mono muted" id="ttot">0.00</span>
+    </div>
+
+    <div class="panel" id="pickPanel" style="display:none">
+      <h2>选择作业目录</h2>
+      <div style="display:flex; gap:8px">
+        <input type="text" id="root" placeholder="例如 C://Users//admin//Pictures//edit_out">
+        <button id="scan">扫描</button>
+      </div>
+      <div class="jobs" id="jobs"></div>
+    </div>
+  </section>
+
+  <aside id="inspector">
+    <div class="sec">
+      <h2>选中的片段</h2>
+      <div id="detail" class="muted" style="font-size:12px">点时间线上的任一段</div>
+
+      <div id="rowVideo" style="display:none">
+        <div class="rowio" id="rowio">
+          <span class="muted">入点</span><input type="number" id="inVal" step="0.05">
+          <span class="muted">出点</span><input type="number" id="outVal" step="0.05">
+          <button class="tiny" id="btnSetIO">改</button>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:8px">
+          分割 / 删除 / 前移后移在时间线工具条上（选中后点亮）。
+        </div>
+        <div class="rowio" id="rowTrans">
+          <span class="muted">转场</span>
+          <select id="transType" style="grid-column:span 1">
+            <option value="black">黑场</option><option value="white">白场</option>
+          </select>
+          <input type="number" id="transDur" step="0.05" min="0.12" max="2" value="0.4">
+          <button class="tiny" id="btnTrans">加在下一段</button>
+          <button class="tiny" id="btnTransDel">去掉</button>
+        </div>
+        <div class="muted" id="transHint" style="font-size:11px;margin-top:6px"></div>
+        <div class="rowio" id="rowSrc" style="grid-template-columns:auto minmax(0,1fr) auto auto">
+          <span class="muted">原声</span>
+          <input type="range" id="vidGain" min="-40" max="24" step="1" value="0">
+          <span class="mono" id="vidGainVal" style="min-width:52px">0 dB</span>
+          <label class="chk" title="只关这一段视频的原声；旁白是整条录音，不受影响"><input type="checkbox" id="vidMute"> 原声静音</label>
+        </div>
+        <div class="ops">
+          <button class="tiny" id="btnDetach"
+            title="把这段的原声搬到音频轨，之后能单独移动、单独调音量">分离原声到音频轨</button>
+        </div>
+      </div>
+
+      <div id="rowAudio" style="display:none">
+        <div class="rowio" id="rowioAud" style="grid-template-columns:auto 1fr">
+          <span class="muted">起点</span><input type="number" id="audStart" step="0.05">
+        </div>
+        <div class="rowio" id="rowioAud2" style="grid-template-columns:auto 1fr auto 1fr">
+          <span class="muted">取段</span><input type="number" id="audIn" step="0.05">
+          <span class="muted">→</span><input type="number" id="audOut" step="0.05">
+        </div>
+        <div class="ops">
+          <button class="tiny" id="btnAudApply">改起点与取段</button>
+        </div>
+        <div class="rowio" id="rowAudGain" style="grid-template-columns:auto 1fr auto auto">
+          <span class="muted">音量</span>
+          <input type="range" id="audGain" min="-40" max="24" step="1" value="0">
+          <span class="mono" id="audGainVal" style="min-width:52px">0 dB</span>
+          <button class="tiny" id="btnAudDel">删除</button>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:6px">
+          音频块是<b>绝对时间</b>：拖中间挪位置、拖左边缘裁掉开头、拖右边缘改结尾。
+          它不推挤画面，也不跟画面走——想对齐就自己摆。
+        </div>
+      </div>
+
+      <div id="rowSub" style="display:none">
+        <input type="text" id="subText" placeholder="这一句字幕（一行，超宽自动折两行）" maxlength="40">
+        <div class="rowio" id="rowioSub">
+          <span class="muted">起</span><input type="number" id="subStart" step="0.05">
+          <span class="muted">止</span><input type="number" id="subEnd" step="0.05">
+          <button class="tiny" id="btnSubApply">改</button>
+        </div>
+        <div class="ops">
+          <button class="tiny" id="btnSubAdd">在播放头加一条</button>
+          <button class="tiny" id="btnSubDel">删除这条</button>
+          <button class="tiny" id="btnSubReset" title="删掉 subs.json，下次出片按旁白重新排字幕">恢复自动字幕</button>
+        </div>
+        <div class="muted" id="subHint" style="font-size:11px;margin-top:6px"></div>
+      </div>
+    </div>
+
+    <div class="sec" id="aiSec">
+      <h2>AI 一句话改</h2>
+      <div class="muted aiSel" id="aiSel">未选中：说「第一段」「最后一句」这类位置</div>
+      <textarea id="aiText" rows="2"
+        placeholder="例如：剪掉第一段开头 3 秒 / 最后一段后面加 0.5 秒黑场 / 把第 2 句字幕改成「…」"></textarea>
+      <div class="aiRow">
+        <span class="muted" id="aiHint">Enter 发送，Shift+Enter 换行</span>
+        <button class="tiny" id="btnAiSend">发送</button>
+      </div>
+      <div class="aiOut" id="aiOut"></div>
+    </div>
+
+    <div class="sec">
+      <h2>工程</h2>
+      <div class="facts" id="facts"></div>
+    </div>
+  </aside>
+</main>
+
+<section id="tlPanel">
+  <div class="bar">
+    <span class="tltitle" id="tlTitle">时间线</span>
+    <span class="badge" id="pending" style="display:none">改了还没导出</span>
+    <button class="tiny" id="btnRebase" style="display:none">放弃历史</button>
+    <span class="spacer"></span>
+    <span class="tlb">
+      <button id="btnSplit" disabled title="在播放头切开选中的段（Ctrl+B）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+          stroke-linecap="round"><circle cx="6" cy="18" r="2.6"/><circle cx="18" cy="18" r="2.6"/>
+          <path d="M7.9 16.1L18 4M16.1 16.1L6 4"/></svg>分割</button>
+      <button id="btnDel" disabled title="删除选中的段落（Delete）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+          stroke-linecap="round"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/></svg>删除</button>
+      <span class="sep"></span>
+      <button id="btnLeft" disabled title="往前挪一位">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+          stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <button id="btnRight" disabled title="往后挪一位">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+          stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button>
+      <span class="sep"></span>
+      <label class="chk" title="播放时自动跳过被剪掉的画面" style="padding:0 4px">
+        <input type="checkbox" id="skipCut" checked> 跳过剪切</label>
+    </span>
+    <span class="zoom">
+      <button id="btnZoomOut" title="缩小（-）">−</button>
+      <input type="range" id="zoomR" min="0" max="100" value="0" title="时间线缩放（Ctrl+滚轮）">
+      <button id="btnZoomIn" title="放大（+）">+</button>
+      <button class="tiny" id="btnZoomFit" title="整片铺满窗口">适配</button>
+      <span class="pctv" id="zoomPct">100%</span>
+    </span>
+  </div>
+  <div class="tl" id="tl">
+    <div class="tlInner" id="tlInner">
+      <div class="ruler" id="ruler"></div>
+      <div class="tracks" id="tracks"></div>
+      <div id="playhead"><i id="phGrip"></i></div>
+      <div id="marker"></div>
+      <div id="scrubTip"></div>
+    </div>
+  </div>
+  <div class="err" id="err"></div>
+  <div class="note" id="note"></div>
+  <div id="plHint">
+    <span class="tg" id="hintTg">⌨ 快捷键与手势说明</span>
+    <div class="more">
+      视频轨：拖<b>左右边缘</b>裁一截，拖<b>片段中间</b>换顺序，<code>Ctrl+B</code> 在播放头切一刀。
+      字幕轨：<b>双击字幕块直接改字</b>（Enter 存），拖块改时间（中间平移、两头改起止）。
+      <b>拖动红色播放头</b>或点刻度尺定位；<code>Ctrl+滚轮</code> / <code>+</code> <code>-</code> 缩放时间线，
+      <code>Alt+滚轮</code> 横向平移，<code>↑</code> <code>↓</code> 跳上一/下一刀口，<code>S</code> 开关吸附。
+      <code>Delete</code> 删掉选中的那段/那条，<code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code> 撤销重做。
+      懒得拖就写在右边<b>「AI 一句话改」</b>里，它翻成同一套操作，改错了照样撤销。
+    </div>
+  </div>
+</section>
+
+<div class="rp" id="rp" style="display:none">
+  <div class="rpHead">
+    <b id="rpTitle">出成片</b>
+    <span class="mono muted" id="rpTime"></span>
+    <span class="spacer"></span>
+    <button class="tiny" id="btnRpClose" title="收起（不影响出片）">×</button>
+  </div>
+  <div class="rpBarWrap"><i id="rpBar"></i></div>
+  <div class="rpSteps" id="rpSteps"></div>
+  <pre class="rpLog" id="rpLog"></pre>
+  <div class="rpFoot">
+    <button class="tiny" id="btnRpCancel">取消出片</button>
+    <span class="spacer"></span>
+    <button class="tiny" id="btnRpPlay" style="display:none">看成片</button>
+    <button class="tiny" id="btnRpOpen" style="display:none">打开目录</button>
+  </div>
+</div>
+
+<div class="imp" id="imp" style="display:none">
+  <div class="impHead">
+    <b>导入素材</b>
+    <span class="muted" style="font-size:11px">不复制文件，只登记路径</span>
+    <span class="spacer"></span>
+    <button class="tiny" id="impClose" title="关掉">×</button>
+  </div>
+  <div class="impPath">
+    <input type="text" id="impDir" placeholder="目录路径">
+    <button class="tiny" id="impGo">打开</button>
+    <button class="tiny" id="impUp" title="上一层">↑</button>
+  </div>
+  <div class="impList" id="impList"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const q = new URLSearchParams(location.search);
+const DIR = q.get('dir') || '';
+
+const TYPES = { video: '视频', voice: '旁白', subtitle: '字幕', bgm: '音乐', audio: '音频' };
+// 时间线横轴：PPS = 每秒多少像素。轨道宽度 = AXIS × PPS。
+// 以前按百分比铺满窗口，3 分钟的片子每段只剩十几像素，鼠标根本抓不住。
+const MINPPS = 3, MAXPPS = 400;
+let DATA = null, AXIS = 1;
+let PPS = 40, FIT = 40;    // FIT 是「适配窗口」那一刻的 PPS，缩放条按它算百分比
+let DIDFIT = false;        // 只在第一次拿到片子时适配窗口，之后保留用户缩放
+let SNAP = true;           // 吸附：拖动时贴齐刀口与播放头
+let SEL = null;            // {id, track}
+let BUSY = false;          // 请求在飞的时候不再发第二条：拖完手一抖会点两下
+let drag = null;
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function fmt(n, d = 2) { return (Number(n) || 0).toFixed(d); }
+function url(t, w) { return '/api/thumb?dir=' + encodeURIComponent(DIR) + '&t=' + t.toFixed(3) + '&w=' + (w || 160); }
+// 轴时间 → 轨道内像素。轨道头占 66px，所有坐标都加这个偏移。
+const GUT = 66;
+function px(t) { return (Math.max(0, Number(t) || 0) * PPS).toFixed(2) + 'px'; }
+function pxw(t) { return Math.max(4, (Math.max(0, Number(t) || 0) * PPS)).toFixed(2) + 'px'; }
+
+// ---------- 与后端说话 ----------
+
+async function post(body) {
+  const r = await fetch('/api/ops', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Req': 'local' },
+    body: JSON.stringify(Object.assign({ dir: DIR }, body)),
+  });
+  return r.json();
+}
+
+// 所有写操作都走这里：成功就整份替换时间线，失败就把后端的话术原样显示。
+// 不在这里做乐观更新——校验在后端，前端先改再回滚会出现「闪一下又变回去」。
+async function run(body) {
+  if (BUSY) return null;
+  BUSY = true;
+  $('err').textContent = '';
+  $('note').textContent = '';
+  try {
+    const j = await post(body);
+    if (j.error) { $('err').textContent = j.error; return null; }
+    if ((j.notes || []).length) $('note').textContent = j.notes.join('；');
+    if (j.project) applyProject(j.project);
+    return j;
+  } catch (e) {
+    $('err').textContent = '请求失败：' + e.message;
+    return null;
+  } finally {
+    BUSY = false;
+  }
+}
+
+const op = (o) => run({ action: 'apply', ops: [o] });
+// 字幕轨的操作要带上 track，后端据此选另一个撤销栈（两条轨的游标互不干扰）
+const sop = (o) => run({ action: 'apply', track: 'subtitle', ops: [o] });
+// 音频轨是第三本账，同样独立。批量发是为了「裁左边缘」能一次把 start 和 in 一起改掉
+const eop = (o) => run({ action: 'apply', track: 'audio', ops: [o] });
+const eops = (os) => run({ action: 'apply', track: 'audio', ops: os });
+
+function audioClips() {
+  const t = DATA && DATA.tracks.find(x => x.type === 'audio');
+  return ((t && t.clips) || []).map(c => ({
+    ...c, dur: c.dur != null ? c.dur : Math.max(0, (c.out || 0) - (c.in || 0)),
+  }));
+}
+
+function subCues() {
+  const t = DATA && DATA.tracks.find(x => x.type === 'subtitle');
+  // end 可能没有（老数据只有 start+dur）：补出来，别让 undefined 混进 op 参数里
+  return ((t && t.clips) || []).map(c => ({
+    ...c, end: c.end != null ? c.end : c.start + c.dur,
+  }));
+}
+function subTrack() {
+  return DATA && DATA.tracks.find(x => x.type === 'subtitle');
+}
+
+// ---------- 选作业 ----------
+
+async function loadList() {
+  $('pickPanel').style.display = '';
+  document.body.classList.add('picking');
+  $('tl').style.display = 'none';
+  $('plHint').style.display = 'none';
+  $('btnRender').disabled = true;
+  $('tlTitle').textContent = '时间线（先选一个作业）';
+  // 记住上次的根目录：换作业时不用再敲一遍长路径
+  $('root').value = q.get('root') || localStorage.getItem('vu_root') || '';
+  await scan();
+}
+async function scan() {
+  const root = $('root').value.trim();
+  const box = $('jobs');
+  box.innerHTML = '<div class="empty">扫描中…</div>';
+  try {
+    const r = await fetch('/api/projects?path=' + encodeURIComponent(root));
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    if (!root) $('root').value = j.root;
+    try { localStorage.setItem('vu_root', $('root').value); } catch (e) { /* 隐私模式下会抛，不影响用 */ }
+    if (!j.projects.length) {
+      box.innerHTML = '<div class="empty">' + (j.exists
+        ? '这个目录下没有作业（子目录里要能有 edl.json）'
+        : '目录不存在：' + esc(j.root)) + '</div>';
+      return;
+    }
+    box.innerHTML = j.projects.map(p => `
+      <div class="job">
+        <span class="nm">${esc(p.name)}</span>
+        <span class="meta">${p.segments} 段 · ${fmt(p.duration, 1)}s${p.final_duration ? ' · 成片 ' + fmt(p.final_duration, 2) + 's' : ''}</span>
+        <button class="tiny" data-dir="${esc(p.dir)}">打开</button>
+      </div>`).join('');
+    box.querySelectorAll('button[data-dir]').forEach(b => {
+      b.onclick = () => { location.search = '?dir=' + encodeURIComponent(b.dataset.dir); };
+    });
+  } catch (e) {
+    box.innerHTML = '<div class="err">' + esc(e.message) + '</div>';
+  }
+}
+
+// ---------- 时间线 ----------
+
+async function loadProject() {
+  $('pickPanel').style.display = 'none';
+  document.body.classList.remove('picking');
+  $('tl').style.display = '';
+  $('plHint').style.display = '';
+  $('btnRender').disabled = false;
+  DIDFIT = false;              // 换了作业，重新按窗口适配一次缩放
+  const r = await fetch('/api/project?dir=' + encodeURIComponent(DIR));
+  const j = await r.json();
+  if (j.error) { $('err').textContent = j.error; return; }
+  // 切片作业没有 edl，是拿作业记的原片现补的整条时间线——不说明白，容易当成
+  // 某条切片在剪（成片还在 slices/ 里，这里剪的是原片整条）
+  $('hint').textContent = j.bootstrap === 'slice-source'
+    ? '切片作业 · 这条时间线是原片整条（成片在 slices/ 里）'
+    : DIR;
+  $('v').src = j.source_url || '';
+  applyProject(j);
+}
+
+function applyProject(j) {
+  DATA = j;
+  AXIS = Math.max(0.1, j.span || j.duration || 0.1);
+  $('tlTitle').textContent = j.name;
+  $('projName').textContent = j.name;
+  document.title = j.name + ' · 时间线';
+  $('ttot').textContent = fmt(AXIS);
+  // 第一次拿到片子才「适配窗口」；之后每次改完都保留用户当前的缩放比例
+  if (!DIDFIT) { DIDFIT = true; fitPPS(); }
+  renderFacts(j);
+  renderRuler();
+  renderTracks(j);
+  renderHistory(j.history || {}, j.history_subs || {});
+  if (SEL && !document.querySelector(`.clip[data-clip="${SEL.id}"]`)) SEL = null;
+  if (SEL) {
+    const el = document.querySelector(`.clip[data-clip="${SEL.id}"]`);
+    if (el) el.classList.add('on');
+  }
+  showDetail();
+  updateAiSel();
+  syncTools();
+  syncHead();
+}
+
+function updateClock() {
+  if (!DATA) return;
+  const tl = srcToTl($('v').currentTime);
+  $('tcur').textContent = tl == null ? '—' : fmt(tl);
+  $('tbar').style.width = Math.min(100, ((tl || 0) / AXIS) * 100) + '%';
+}
+
+function renderFacts(j) {
+  const head = j.cover_head || 0;
+  const plan = (j.duration || 0) + head;
+  const fin = j.final_duration;
+  const diff = fin == null ? null : fin - plan;
+  const cls = diff == null ? 'muted' : (Math.abs(diff) <= 0.05 ? 'ok' : 'warn');
+  const cv = j.canvas ? `${j.canvas.w}×${j.canvas.h} ${j.canvas.fps}fps` : '未知';
+  // 导过 edl 之后成片时长就作废了，这时候「差多少」没有意义，得说清楚
+  const stale = j.export_pending && fin != null;
+  $('facts').innerHTML = `
+    <span class="k">剪辑轴</span><span class="mono">${fmt(j.duration)}s${j.span > j.duration + 0.001 ? `（最长轨到 ${fmt(j.span)}s）` : ''}</span>
+    <span class="k">封面片头</span><span class="mono">${fmt(head)}s</span>
+    <span class="k">计划成片</span><span class="mono">${fmt(plan)}s</span>
+    <span class="k">实际成片</span><span class="mono">${fin == null ? '没有 final.report.json' : fmt(fin) + 's' + (stale ? '（旧的）' : '')}</span>
+    <span class="k">时长差</span><span class="mono ${cls}">${diff == null ? '—' : (diff >= 0 ? '+' : '') + fmt(diff) + 's' + (Math.abs(diff) <= 0.05 ? ' ✓' : ' ⚠')}</span>
+    <span class="k">画幅</span><span class="mono">${cv}</span>
+    <span class="k">字幕</span><span class="mono">${(j.subs && j.subs.count) || 0} 条 · ${j.subs && j.subs.edited ? '改过（subs.json）' : '按旁白自动生成'}</span>
+    <span class="k">工程文件</span><span class="mono">${j.has_project ? 'project.json' : '从 edl.json 现转（还没存工程）'}</span>`;
+  $('pending').style.display = j.export_pending ? '' : 'none';
+}
+
+function niceStep(span) {
+  const want = span / 8;
+  for (const s of [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120]) if (s >= want) return s;
+  return 300;
+}
+
+// 只画「看得见」那一段的刻度：放大到 400px/s 时整片刻度有上千个，全画会卡死
+function renderRuler() {
+  const tl = $('tl');
+  const W = AXIS * PPS;
+  $('ruler').style.width = W.toFixed(2) + 'px';
+  const t0 = Math.max(0, (tl.scrollLeft - GUT) / PPS);
+  const t1 = Math.min(AXIS, t0 + Math.max(120, tl.clientWidth) / PPS);
+  const step = niceStep(Math.max(0.2, t1 - t0));
+  const first = Math.floor(t0 / step) * step;
+  // 只画落在 [first, t1] 里的刻度。+1e-9 是防浮点：8.0/2 有时算出 3.9999999
+  const n = Math.floor((t1 - first) / step + 1e-9) + 1;
+  let h = '';
+  for (let i = 0; i < n; i++) {
+    const t = Math.max(0, +(first + i * step).toFixed(4));
+    const style = t === 0 ? 'left:0;transform:none' : `left:${px(t)}`;
+    h += `<span style="${style}">${t.toFixed(step < 1 ? 1 : 0)}s</span>`;
+  }
+  $('ruler').innerHTML = h;
+}
+
+// ---------- 时间线缩放 ----------
+// 缩放条走对数刻度：3px/s 到 400px/s 跨两个数量级，线性滑动会把前段全挤在一格里
+function zoomFromSlider(v) {
+  const lo = Math.log(MINPPS), hi = Math.log(MAXPPS);
+  return Math.exp(lo + (v / 100) * (hi - lo));
+}
+function syncZoomUI() {
+  $('zoomPct').textContent = Math.round(PPS / (FIT || PPS) * 100) + '%';
+  const lo = Math.log(MINPPS), hi = Math.log(MAXPPS);
+  $('zoomR').value = Math.round((Math.log(PPS) - lo) / (hi - lo) * 100);
+}
+// 客户端 X → 轴时间。所有点击/拖动定位都走这一个换算，口径只有一份
+function xToTime(clientX) {
+  const r = $('tl').getBoundingClientRect();
+  return Math.max(0, Math.min(AXIS, ($('tl').scrollLeft + clientX - r.left - GUT) / PPS));
+}
+// 吸附：拖到离刀口 10px 以内就贴上去（剪映的磁吸手感）。S 键可以关
+function cutPoints() {
+  const out = [];
+  for (const c of videoClips()) { out.push(c.start, c.start + c.dur); }
+  return out;
+}
+function snapT(t) {
+  if (!SNAP) return t;
+  const tol = 10 / PPS;
+  let best = t, bd = tol;
+  for (const x of cutPoints()) {
+    const d = Math.abs(x - t);
+    if (d < bd) { bd = d; best = x; }
+  }
+  return Math.max(0, Math.min(AXIS, best));
+}
+// 缩放时把鼠标下的那个时刻钉住不动（剪映/CapCut 的手感），否则一放大就跳到别处
+function setPPS(v, anchorX, asFit) {
+  const tl = $('tl');
+  const keep = anchorX == null ? null : xToTime(anchorX);
+  const off = anchorX == null ? 0 : anchorX - tl.getBoundingClientRect().left;
+  PPS = Math.max(MINPPS, Math.min(MAXPPS, v));
+  if (asFit) FIT = PPS;
+  renderRuler();
+  if (DATA) renderTracks(DATA);
+  syncHead();
+  syncZoomUI();
+  if (keep != null) tl.scrollLeft = Math.max(0, GUT + keep * PPS - off);
+}
+function fitPPS() {
+  const w = Math.max(160, $('tl').clientWidth - GUT - 6);
+  setPPS(w / AXIS, null, true);
+  $('tl').scrollLeft = 0;
+}
+// 比例缩放（+/- 键、按钮）：以视口中心为锚点
+function zoomBy(k) {
+  const r = $('tl').getBoundingClientRect();
+  setPPS(PPS * k, r.left + GUT + (r.width - GUT) / 2);
+}
+
+// 轨道从上到下的顺序：画面 → 音频 → 旁白 → 字幕。后端补轨是 append 到末尾，
+// 顺序不可靠；只在这里排一次，不动数据，导出和撤销都不受影响。
+const TRACK_ORDER = { video: 0, audio: 1, voice: 2, subtitle: 3 };
+
+// 音频轨在模型上**允许重叠**（可以两条同时响），但一条 lane 里两条块压在一起，
+// 上面那条会把下面那条盖死——点不中、拖不动，用户会以为块丢了。
+// 所以按「贪心占位」摞成子行：先来的占第一行，撞上了才往下排。
+// 不重叠的常见情况仍是单行，外观和其它轨完全一致，只有真撞上了才变高。
+const ROWH = 28;
+function packRows(clips) {
+  const ends = [];
+  const row = new Map();
+  [...clips].sort((a, b) => (a.start - b.start) || ((b.dur || 0) - (a.dur || 0))).forEach(c => {
+    let i = ends.findIndex(e => e <= c.start + 1e-6);
+    if (i < 0) { i = ends.length; ends.push(0); }
+    ends[i] = c.start + (c.dur || 0);
+    row.set(c.id, i);
+  });
+  return { row, n: Math.max(1, ends.length) };
+}
+
+function renderTracks(j) {
+  const box = $('tracks');
+  const ordered = [...(j.tracks || [])].sort(
+    (a, b) => (TRACK_ORDER[a.type] ?? 9) - (TRACK_ORDER[b.type] ?? 9));
+  box.innerHTML = ordered.map(tr => {
+    const pk = tr.type === 'audio' ? packRows(tr.clips) : null;
+    const clips = tr.clips.map(c => {
+      const left = px(c.start);
+      const w = pxw(c.dur);
+      let inner = '';
+      if (tr.type === 'video') {
+        const t = (c.in || 0) + Math.min(0.3, (c.dur || 0) / 2);
+        // 从素材库插进来的段来自**别的文件**，不能拿主源片按时间抽帧——
+        // media id 是 ext:<素材库 id>，正好能换成素材自己的缩略图
+        const mid = String(c.media || '');
+        const ext = mid.startsWith('ext:') ? mid.slice(4) : '';
+        const img = ext
+          ? '/api/library/thumb?id=' + encodeURIComponent(ext)
+          : url(t, 120);
+        inner = `<div class="th" style="background-image:url('${img}')"></div>`;
+      }
+      const gain = Number(c.gain_db) || 0;
+      const gtxt = Math.abs(gain) >= 0.05 ? ` ${gain > 0 ? '+' : ''}${fmt(gain, 0)}dB` : '';
+      const label = tr.type === 'video'
+        ? `${c.id} · ${fmt(c.in, 2)}–${fmt(c.out, 2)}${c.mute ? ' · 静音' : ''}${gtxt}`
+        : tr.type === 'subtitle' ? (c.text || '')
+        : tr.type === 'audio' ? `${c.id} · ${fmt(c.start)}–${fmt(c.start + c.dur)}${gtxt}`
+        : `${c.dur.toFixed(2)}s`;
+      // 可拖的轨才给裁边手柄：视频轨改源片入出点，字幕轨改起止时间，音频轨改取用的区间。
+      // 字幕轨即使是「从 final.srt 读的只读快照」也允许动——第一次改后端会自动转成 subs.json。
+      const canTrim = tr.type === 'subtitle' || tr.type === 'audio'
+        || (tr.type === 'video' && !tr.readonly);
+      const handles = canTrim
+        ? '<div class="h l" data-edge="in"></div><div class="h r" data-edge="out"></div>' : '';
+      const cls = (tr.type === 'video' && String(c.media || '').startsWith('ext:') ? 'ext ' : '')
+        + (tr.type === 'audio' ? 'aud ' : '')
+        + (tr.type === 'subtitle' ? 'sub' : (tr.type === 'voice' ? 'voice' : ''));
+      // 只有真发生重叠（>1 行）才改成定高的子行；单行时保持 top/bottom 拉伸，与别的轨一致
+      const vs = pk && pk.n > 1
+        ? `;top:${3 + (pk.row.get(c.id) || 0) * ROWH}px;height:${ROWH - 6}px` : '';
+      return `<div class="clip ${cls}" data-clip="${esc(c.id)}" data-track="${esc(tr.type)}"
+        style="left:${left};width:${w}${vs}" title="${esc(label)}">
+        ${inner}<div class="cap">${esc(label)}</div>${handles}</div>`;
+    }).join('');
+
+    // 转场带：画在切点两侧（各占 dur/2），纯提示不挡拖拽
+    let extra = '';
+    if (tr.type === 'video') {
+      extra = tr.clips.filter(c => c.trans_out && c.trans_out.dur > 0).map(c => {
+        const d = c.trans_out.dur;
+        const at = c.start + c.dur;
+        return `<div class="trans" title="${c.id} 后 ${fmt(d, 2)}s 转场"
+          style="left:${px(at - d / 2)};width:${pxw(d)}"></div>`;
+      }).join('');
+    }
+
+    const hs = j.history_subs || {};
+    const ha = j.history_audio || {};
+    const mini = tr.type === 'subtitle'
+      ? `<span class="mini">
+           <button class="tiny" id="subUndo" ${hs.can_undo ? '' : 'disabled'}
+             title="${esc(hs.can_undo ? '撤销：' + hs.undo_label : '没有可撤销的字幕改动')}">撤</button>
+           <button class="tiny" id="subRedo" ${hs.can_redo ? '' : 'disabled'}
+             title="${esc(hs.can_redo ? '重做：' + hs.redo_label : '没有可重做的')}">重</button>
+         </span>`
+      : tr.type === 'audio'
+      ? `<span class="mini">
+           <button class="tiny" id="audUndo" ${ha.can_undo ? '' : 'disabled'}
+             title="${esc(ha.can_undo ? '撤销：' + ha.undo_label : '没有可撤销的音频改动')}">撤</button>
+           <button class="tiny" id="audRedo" ${ha.can_redo ? '' : 'disabled'}
+             title="${esc(ha.can_redo ? '重做：' + ha.redo_label : '没有可重做的')}">重</button>
+         </span>`
+      : '';
+
+    return `<div class="track">
+      <div class="tname${mini ? ' withmini' : ''}"><span class="lbl">${TYPES[tr.type] || tr.type}${tr.readonly ? ' 🔒' : ''}</span>${mini}</div>
+      <div class="lane ${tr.type}" data-track="${esc(tr.type)}"
+        style="width:${(AXIS * PPS).toFixed(2)}px${pk && pk.n > 1
+          ? `;min-height:${3 + pk.n * ROWH}px` : ''}">${clips}${extra}</div>
+    </div>`;
+  }).join('');
+
+  // 改完静音/音量会重渲染轨道，这里顺手同步一次预览音量：暂停时不播 timeupdate，
+  // 不补这一下就要等下次播放才生效。
+  applyPreviewAudio();
+
+  box.querySelectorAll('.clip').forEach(el => {
+    el.addEventListener('pointerdown', onClipDown);
+    // 只阻止冒泡（否则点片段会被当成"点轨道空白"再按坐标跳一次），选中在 pointerdown 里做
+    el.addEventListener('click', (ev) => ev.stopPropagation());
+    // 双击字幕块原地改字：剪映里最顺的一条路，不用再跑去右栏点三下
+    if (el.dataset.track === 'subtitle') el.addEventListener('dblclick', onCueDbl);
+  });
+  box.querySelectorAll('.lane').forEach(lane => {
+    lane.onclick = (ev) => {
+      // 用统一的换算：轨道可能横向滚动了，getBoundingClientRect 已经偏了
+      seek(tlToSrc(xToTime(ev.clientX)));
+    };
+    // 素材卡片拖进来：视频轨是「插入」（后面后移），音频轨是「按落点摆一段」。
+    // 旁白轨不给放——它来自 voiceover.json，是整条录音。
+    const laneTrack = lane.dataset.track;
+    if (laneTrack !== 'video' && laneTrack !== 'audio') return;
+    lane.addEventListener('dragover', (ev) => {
+      if (!MDND) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'copy';
+      const m = $('marker');
+      m.style.display = 'block';
+      m.style.left = (GUT + snapT(xToTime(ev.clientX)) * PPS).toFixed(2) + 'px';
+    });
+    lane.addEventListener('dragleave', () => { $('marker').style.display = 'none'; });
+    lane.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      $('marker').style.display = 'none';
+      const a = MDND;
+      MDND = null;
+      if (!a) return;
+      const at = snapT(xToTime(ev.clientX));
+      if (laneTrack === 'audio') addAudioAsset(a, at);
+      else insertAsset(a, at);
+    });
+  });
+  if ($('subUndo')) $('subUndo').onclick = () => run({ action: 'undo', track: 'subtitle' });
+  if ($('subRedo')) $('subRedo').onclick = () => run({ action: 'redo', track: 'subtitle' });
+  if ($('audUndo')) $('audUndo').onclick = () => run({ action: 'undo', track: 'audio' });
+  if ($('audRedo')) $('audRedo').onclick = () => run({ action: 'redo', track: 'audio' });
+  // 重画之后要把选中态补回来：拖到一半松手（没超过阈值）会走重画这条路，
+  // 不补的话高亮会消失，用户以为选中丢了
+  if (SEL) {
+    const on = box.querySelector(`.clip[data-clip="${SEL.id}"][data-track="${SEL.track}"]`);
+    if (on) on.classList.add('on');
+  }
+}
+
+function renderHistory(h, hs) {
+  const u = $('btnUndo'), r = $('btnRedo');
+  u.disabled = !h.can_undo;
+  r.disabled = !h.can_redo;
+  u.title = h.can_undo ? '撤销：' + h.undo_label : '没有可撤销的';
+  r.title = h.can_redo ? '重做：' + h.redo_label : '没有可重做的';
+  const broken = h.consistent === false;
+  $('btnRebase').style.display = broken ? '' : 'none';
+  if (broken) {
+    $('note').textContent = '工程文件和操作日志对不上（可能被手工改过）：' + (h.mismatch || []).join('；')
+      + '。撤销重做已停用；点「放弃历史」把当前画面当成新起点再继续。';
+    u.disabled = r.disabled = true;
+  }
+  // 字幕轨是另一本账：它的日志对不上时，只停字幕的撤销，视频照常
+  if (hs && hs.consistent === false) {
+    $('note').textContent = '字幕轨的文件和日志对不上：' + (hs.mismatch || []).join('；')
+      + '。字幕撤销已停用，点「恢复自动字幕」可以重来。';
+  }
+}
+
+// ---------- 选中 ----------
+
+function pick(el) {
+  const track = el.dataset.track, id = el.dataset.clip;
+  document.querySelectorAll('.clip.on').forEach(x => x.classList.remove('on'));
+  el.classList.add('on');
+  SEL = { id, track };
+  const tr = DATA.tracks.find(t => t.type === track);
+  const c = tr && tr.clips.find(x => x.id === id);
+  if (!c) return;
+  seek(track === 'video' ? (c.in || 0) : tlToSrc(c.start));
+  showDetail();
+  updateAiSel();
+  syncTools();
+}
+
+// 工具条按钮的可用态：没选中就灰着，跟剪映一样，不用点了才告诉你要先选
+function syncTools() {
+  const vc = videoClips();
+  const isVid = !!(SEL && SEL.track === 'video');
+  const isAud = !!(SEL && SEL.track === 'audio');
+  const i = isVid ? vc.findIndex(c => c.id === SEL.id) : -1;
+  // 分割/前移/后移只对视频轨有意义：音频是绝对时间，没有「顺序」也没有「切一刀」——
+  // 想让一条音频分两段，拖左边缘缩小再放一条就行。
+  $('btnSplit').disabled = !(isVid && i >= 0);
+  $('btnDel').disabled = !(SEL && (isVid || isAud || SEL.track === 'subtitle'));
+  $('btnLeft').disabled = !(i > 0);
+  $('btnRight').disabled = !(i >= 0 && i < vc.length - 1);
+}
+
+// 当前选中 → AI 面板提示。模型靠这一行解开「这段/它」，人也要看见它，否则不知道 AI 会认哪一句
+function updateAiSel() {
+  const el = $('aiSel');
+  if (!el) return;
+  const tr = SEL && DATA && DATA.tracks.find(t => t.type === SEL.track);
+  const c = tr && (tr.clips || []).find(x => x.id === SEL.id);
+  if (!c) {
+    el.className = 'muted aiSel';
+    el.textContent = '未选中：说「第一段」「最后一句」这类位置';
+    return;
+  }
+  const clips = tr.clips || [];
+  const no = clips.findIndex(x => x.id === SEL.id) + 1;
+  let label;
+  if (SEL.track === 'subtitle') {
+    const txt = String(c.text || '').slice(0, 18);
+    label = `第 ${no} 句字幕（${fmt(c.start)}s 起）「${txt}」`;
+  } else if (SEL.track === 'audio') {
+    label = `第 ${no} 条音频（${fmt(c.start)}s 起，${fmt(c.dur || 0)}s）`;
+  } else {
+    label = `第 ${no} 段（轴上 ${fmt(c.start)}s 起，${fmt(c.dur || 0)}s）`;
+  }
+  el.className = 'aiSel on';
+  el.textContent = '当前选中：' + label + '　说「这段/这句/它」就指它';
+}
+
+function showDetail() {
+  const box = $('detail');
+  const tr = SEL && DATA && DATA.tracks.find(t => t.type === SEL.track);
+  const c = tr && tr.clips.find(x => x.id === SEL.id);
+  if (!c) {
+    box.className = 'muted';
+    box.style.fontSize = '12px';
+    box.textContent = '点时间线上的任一段';
+    $('rowVideo').style.display = 'none';
+    $('rowSub').style.display = 'none';
+    $('rowAudio').style.display = 'none';
+    return;
+  }
+  box.className = '';
+  box.style.fontSize = '12px';
+  const rows = [
+    ['轨道', TYPES[SEL.track] || SEL.track], ['id', c.id],
+    ['剪辑轴', `${fmt(c.start)}s → ${fmt(c.start + c.dur)}s（长 ${fmt(c.dur)}s）`],
+  ];
+  if (SEL.track === 'video') {
+    rows.push(['源片内', `${fmt(c.in)}s → ${fmt(c.out)}s`], ['倍速', fmt(c.speed || 1) + '×']);
+    const g = Number(c.gain_db) || 0;
+    rows.push(['原声', c.mute ? '已静音'
+      : (Math.abs(g) >= 0.05 ? `${g > 0 ? '+' : ''}${fmt(g, 1)}dB` : '原样')]);
+  }
+  if (SEL.track === 'audio') rows.push(['取段', `${fmt(c.in)}s → ${fmt(c.out)}s`]);
+  if (c.text) rows.push(['文字', c.text]);
+  if (c.path) rows.push(['素材', c.path]);
+  box.innerHTML = rows.map(([k, v]) =>
+    `<div style="display:flex;gap:10px;margin-bottom:3px"><span class="muted" style="width:56px;flex:none">${k}</span><span class="mono" style="word-break:break-all">${esc(v)}</span></div>`).join('');
+
+  const isVideo = SEL.track === 'video' && !tr.readonly;
+  // 字幕轨不再看 readonly：只读快照改一次就变成 subs.json，第一次不该被挡在门外
+  const isSub = SEL.track === 'subtitle';
+  const isAud = SEL.track === 'audio';
+  $('rowVideo').style.display = isVideo ? '' : 'none';
+  $('rowSub').style.display = isSub ? '' : 'none';
+  $('rowAudio').style.display = isAud ? '' : 'none';
+
+  if (isVideo) {
+    $('inVal').value = (+c.in).toFixed(2);
+    $('outVal').value = (+c.out).toFixed(2);
+    // 原声：音量滑块 + 静音。两者都走视频轨自己的撤销栈（它改的是这一段的声音）
+    const vg = Number(c.gain_db) || 0;
+    $('vidGain').value = String(Math.round(vg));
+    $('vidGainVal').textContent = `${vg > 0 ? '+' : ''}${fmt(vg, 0)} dB`;
+    $('vidMute').checked = !!c.mute;
+    $('btnDetach').disabled = !!c.mute || !c.path;
+    $('btnDetach').title = c.mute
+      ? '这段原声已经静音了；想单独挪声音先取消静音'
+      : '把这段的原声搬到音频轨，之后能单独移动、单独调音量（这段画面会静音）';
+    // 转场只能加在两段之间：最后一段后面没画面，按钮直接禁掉并说清原因
+    const clips = videoClips();
+    const last = clips.length < 2 || clips[clips.length - 1].id === c.id;
+    const t = c.trans_out || null;
+    $('btnTrans').disabled = last;
+    $('btnTransDel').disabled = !t;
+    if (t) { $('transType').value = t.type || 'black'; $('transDur').value = (+t.dur).toFixed(2); }
+    $('transHint').textContent = last
+      ? '这是最后一段，后面没有画面，转场要加在两段之间（先切一刀就有了）。'
+      : (t ? `到下一段：${t.type === 'white' ? '白场' : '黑场'} ${fmt(t.dur)}s（总长不变）`
+           : '黑场/白场不吃时长，加了之后旁白和字幕都不用重配。');
+  }
+  if (isSub) {
+    $('subText').value = c.text || '';
+    $('subStart').value = (+c.start).toFixed(2);
+    $('subEnd').value = (+c.end).toFixed(2);
+    const s = DATA.subs || {};
+    $('subHint').textContent = s.edited
+      ? `字幕已改过（${s.count} 条，存在 subs.json）。改完点「导出到 edl.json」才会进成片。`
+      : '现在是 final.srt 的只读快照；改一下就会转成可编辑的 subs.json。';
+  }
+  if (isAud) {
+    $('audStart').value = (+c.start).toFixed(2);
+    $('audIn').value = (+c.in).toFixed(2);
+    $('audOut').value = (+c.out).toFixed(2);
+    const ag = Number(c.gain_db) || 0;
+    $('audGain').value = String(Math.round(ag));
+    $('audGainVal').textContent = `${ag > 0 ? '+' : ''}${fmt(ag, 0)} dB`;
+  }
+}
+
+// ---------- 拖动：裁边 / 换顺序 ----------
+
+function onClipDown(ev) {
+  const el = ev.currentTarget;
+  const track = el.dataset.track;
+  // 按下就选中（跟剪映/Pr 一样），别等 click：拖过之后 click 不一定还来
+  pick(el);
+  if (ev.button !== 0) return;
+  const edge = ev.target.dataset && ev.target.dataset.edge;
+
+  if (track === 'subtitle') {
+    const c = subCues().find(x => x.id === el.dataset.clip);
+    if (!c) return;      // 只读快照也能改：后端第一次改会自动落成 subs.json
+    drag = { mode: 'cue', edge: edge || '', el, c,
+             x0: ev.clientX, ds: 0, moved: false };
+    ev.preventDefault();
+    ev.stopPropagation();
+    document.addEventListener('pointermove', onDragMove);
+    document.addEventListener('pointerup', onDragUp, { once: true });
+    document.addEventListener('pointercancel', onDragUp, { once: true });
+    return;
+  }
+  if (track === 'audio') {
+    const a = audioClips().find(x => x.id === el.dataset.clip);
+    if (!a) return;
+    drag = { mode: 'aud', edge: edge || '', el, c: a,
+             x0: ev.clientX, ds: 0, moved: false };
+    ev.preventDefault();
+    ev.stopPropagation();
+    document.addEventListener('pointermove', onDragMove);
+    document.addEventListener('pointerup', onDragUp, { once: true });
+    document.addEventListener('pointercancel', onDragUp, { once: true });
+    return;
+  }
+  if (track !== 'video') return;                // 旁白轨只给点选，不给拖
+  const c = videoClips().find(x => x.id === el.dataset.clip);
+  if (!c) return;
+
+  drag = {
+    mode: edge ? 'trim' : 'move', edge: edge || '', el, c,
+    x0: ev.clientX, dsec: 0, moved: false, speed: c.speed || 1,
+  };
+  ev.preventDefault();
+  ev.stopPropagation();
+  document.addEventListener('pointermove', onDragMove);
+  document.addEventListener('pointerup', onDragUp, { once: true });
+  document.addEventListener('pointercancel', onDragUp, { once: true });
+}
+
+function onDragMove(ev) {
+  if (!drag) return;
+  const dx = ev.clientX - drag.x0;
+  if (drag.mode === 'aud') {
+    // 音频块的三处手柄：中间挪起点；左边缘「连起点一起右移」= 裁掉开头（右边缘不动）；
+    // 右边缘只改 out。视觉一律按块的实际起止画，不按 in/out 画——否则拖起来像在改别的东西。
+    const c = drag.c, el = drag.el, cap = el.querySelector('.cap');
+    const ds = dx / PPS;
+    const min = 0.1;
+    if (drag.edge === 'in') {
+      const d = Math.max(-c.start, Math.min(ds, c.dur - min));
+      drag.ds = d;
+      el.style.left = px(c.start + d);
+      el.style.width = pxw(Math.max(min, c.dur - d));
+      cap.textContent = `${c.id} · ${fmt(c.start + d)}–${fmt(c.start + c.dur)}`;
+    } else if (drag.edge === 'out') {
+      const d = Math.max(-(c.dur - min), ds);
+      drag.ds = d;
+      el.style.width = pxw(Math.max(min, c.dur + d));
+      cap.textContent = `${c.id} · ${fmt(c.start)}–${fmt(c.start + c.dur + d)}`;
+    } else {
+      const d = Math.max(-c.start, ds);
+      drag.ds = d;
+      el.style.left = px(c.start + d);
+      cap.textContent = `${c.id} · ${fmt(c.start + d)}–${fmt(c.start + c.dur + d)}`;
+    }
+    return;
+  }
+  if (drag.mode === 'cue') {
+    // 字幕拖时间：拖中间整体平移，拖两头改一头。下限 0.3s 是「读得完一句」的界，
+    // 真正的校验在后端（它还会看有没有超出画面）。
+    const c = drag.c, el = drag.el, cap = el.querySelector('.cap');
+    let ds = dx / PPS;
+    const minDur = 0.3;
+    if (drag.edge === 'in') ds = Math.max(-c.start, Math.min(ds, c.dur - minDur));
+    else if (drag.edge === 'out') ds = Math.max(-(c.dur - minDur), Math.min(ds, AXIS - c.start - c.dur));
+    else ds = Math.max(-c.start, Math.min(ds, AXIS - (c.start + c.dur)));
+    drag.ds = ds;
+    if (drag.edge === 'in') {
+      el.style.left = px(c.start + ds);
+      el.style.width = pxw(Math.max(0.1, c.dur - ds));
+      cap.textContent = `${fmt(c.start + ds)}–${fmt(c.end)} ${c.text}`;
+    } else if (drag.edge === 'out') {
+      el.style.width = pxw(Math.max(0.1, c.dur + ds));
+      cap.textContent = `${fmt(c.start)}–${fmt(c.end + ds)} ${c.text}`;
+    } else {
+      el.style.left = px(c.start + ds);
+      cap.textContent = `${fmt(c.start + ds)}–${fmt(c.end + ds)} ${c.text}`;
+    }
+    return;
+  }
+  if (drag.mode === 'trim') {
+    // 先把"鼠标位移"换成"往里缩了多少秒"：拖右边缘时鼠标往左才是缩，
+    // 拖左边缘时往右才是缩。这一步必须在 clamp 之前做，否则往左拖会被钳成 0
+    // （这个 bug 真的发生过：拖右边缘怎么拖都不动，看着像拖拽没接上）。
+    let dt = (drag.edge === 'in' ? dx : -dx) / PPS;
+    // 只能往里缩：往外拉会盖住隔壁片段，而轨道是一条接一条的，"重叠"在这个模型里
+    // 没有意义。要把剪掉的要回来，用入点/出点输入框（那条走的是负 delta）。
+    dt = Math.max(0, Math.min(dt, drag.c.dur - 0.05));
+    drag.dsec = dt;
+    const c = drag.c, el = drag.el;
+    const cap = el.querySelector('.cap');
+    if (drag.edge === 'in') {
+      el.style.left = px(c.start + dt);
+      el.style.width = pxw(Math.max(0.05, c.dur - dt));
+      cap.textContent = `${c.id} · ${fmt(c.in + dt * drag.speed)}–${fmt(c.out)}`;
+    } else {
+      el.style.width = pxw(Math.max(0.05, c.dur - dt));
+      cap.textContent = `${c.id} · ${fmt(c.in)}–${fmt(c.out - dt * drag.speed)}`;
+    }
+    return;
+  }
+  if (Math.abs(dx) > 5) {
+    drag.moved = true;
+    drag.el.classList.add('drag');
+    const m = $('marker');
+    m.style.display = 'block';
+    m.style.left = (GUT + snapT(xToTime(ev.clientX)) * PPS).toFixed(2) + 'px';
+  }
+}
+
+function onDragUp(ev) {
+  document.removeEventListener('pointermove', onDragMove);
+  const d = drag;
+  drag = null;
+  $('marker').style.display = 'none';
+  if (!d) return;
+  if (d.mode === 'aud') {
+    if (Math.abs(d.ds) < 0.02) { renderTracks(DATA); showDetail(); return; }   // 手抖，不算
+    const c = d.c;
+    if (d.edge === 'in') {
+      // 裁掉开头：起点和入点一起前移，出点不动。两条 op 一批发，后端按原子处理——
+      // 只发 trim 的话起点不变，块会「左边缘不动、右边缘缩回去」，手感完全不对。
+      eops([
+        { op: 'move_audio', clip: c.id, start: +(c.start + d.ds).toFixed(3) },
+        { op: 'trim_audio', clip: c.id, edge: 'in', delta: +d.ds.toFixed(3) },
+      ]);
+    } else if (d.edge === 'out') {
+      eop({ op: 'trim_audio', clip: c.id, edge: 'out', to: +(c.out + d.ds).toFixed(3) });
+    } else {
+      eop({ op: 'move_audio', clip: c.id, start: +(c.start + d.ds).toFixed(3) });
+    }
+    return;
+  }
+  if (d.mode === 'cue') {
+    if (Math.abs(d.ds) < 0.02) { renderTracks(DATA); showDetail(); return; }   // 手抖，不算
+    const c = d.c;
+    const start = +(c.start + (d.edge === 'out' ? 0 : d.ds)).toFixed(3);
+    const end = +(c.end + (d.edge === 'in' ? 0 : d.ds)).toFixed(3);
+    sop({ op: 'retime', clip: c.id, start, end });
+    return;
+  }
+  if (d.mode === 'trim') {
+    d.el.classList.remove('drag');
+    if (d.dsec < 0.02) { renderTracks(DATA); showDetail(); return; }   // 手抖，不算
+    // 轴上缩了 dsec 秒 = 源片里缩了 dsec×speed 秒；trim 的 delta 是"往里推多少"
+    op({ op: 'trim', clip: d.c.id, edge: d.edge, delta: +(d.dsec * d.speed).toFixed(3) });
+    return;
+  }
+  d.el.classList.remove('drag');
+  if (!d.moved) return;                 // 没挪动：pointerdown 里已经选中了，不用再做什么
+  const t = snapT(xToTime(ev.clientX));
+  const clips = videoClips();
+  let idx = clips.findIndex(c => t < c.start + c.dur / 2);
+  if (idx < 0) idx = clips.length - 1;
+  const cur = clips.findIndex(c => c.id === d.c.id);
+  if (idx === cur) { renderTracks(DATA); showDetail(); return; }
+  op({ op: 'move', clip: d.c.id, to_index: idx });
+}
+
+// ---------- 素材库（左上角） ----------
+// 数据全来自 /api/library（跟出片页同一个库、同一份记录）：只登记路径，不搬文件。
+// 添加方式对齐剪映：卡片右上角的「＋」插到播放头，或者直接把卡片拖到视频轨上。
+
+let LIB = [];          // 库里的视频素材
+let MDND = null;       // 正在拖的素材。dragover 里读不到 dataTransfer 的内容，只能借这个
+
+async function libLoad() {
+  const box = $('libGrid');
+  if (!box) return;
+  if (!LIB.length) box.innerHTML = '<div class="mEmpty">读素材库…</div>';
+  try {
+    const r = await fetch('/api/library?kind=all&limit=200');
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    LIB = j.items || [];
+    libRender();
+  } catch (e) {
+    box.innerHTML = `<div class="mEmpty">素材库读不出来：${esc(e.message)}</div>`;
+  }
+}
+
+function libRender() {
+  const box = $('libGrid');
+  const qq = ($('libQ').value || '').trim().toLowerCase();
+  const items = qq ? LIB.filter(x => String(x.name || '').toLowerCase().includes(qq)) : LIB;
+  if (!items.length) {
+    box.innerHTML = `<div class="mEmpty">${LIB.length
+      ? '没有名字里带「' + esc(qq) + '」的素材'
+      : '素材库还是空的。<br>点上面的「导入」挑一个视频；剪过一次片之后，用过的素材会自动进来。'}</div>`;
+    return;
+  }
+  box.innerHTML = items.map(x => {
+    const gone = x.exists === false;
+    const isAud = x.kind === 'audio';
+    const dur = Number(x.dur) || 0;
+    const sub = gone ? '文件已不在原位置'
+      : [dur ? dur.toFixed(1) + 's' : '时长未知',
+         x.w && x.h ? x.w + '×' + x.h : ''].filter(Boolean).join(' · ');
+    // 音频没有画面可抽，别去请求缩略图——那只会每次都 404，然后挂一句「没有缩略图」
+    const thumb = isAud ? '<div class="mth aud">音频</div>'
+      : `<div class="mth"><img src="${esc(x.thumb_url || ('/api/library/thumb?id=' + x.id))}" alt="" loading="lazy"></div>`;
+    return `<div class="mcard${gone ? ' gone' : ''}" draggable="${gone ? 'false' : 'true'}"
+        data-id="${x.id}" data-kind="${isAud ? 'audio' : 'video'}" title="${esc(x.path)}">
+      ${thumb}
+      <button class="madd" title="${isAud ? '摆到播放头（音频轨）' : '插到播放头（视频轨）'}">＋</button>
+      <div class="mn">${esc(x.name)}</div>
+      <div class="md">${esc(sub)}</div>
+    </div>`;
+  }).join('');
+
+  box.querySelectorAll('.mth img').forEach(img => {
+    img.onerror = () => { img.parentNode.innerHTML = '<span>没有缩略图</span>'; };
+  });
+  box.querySelectorAll('.mcard').forEach(card => {
+    const a = LIB.find(x => String(x.id) === card.dataset.id);
+    if (!a || a.exists === false) {
+      card.onclick = () => {
+        $('libFoot').textContent = '这条素材的文件不在原位置了：移回来，或用「导入」重新登记一次';
+      };
+      return;
+    }
+    card.querySelector('.madd').onclick = (ev) => {
+      ev.stopPropagation();
+      if (a.kind === 'audio') addAudioAsset(a, null);
+      else insertAsset(a, null);
+    };
+    card.onclick = () => {
+      $('libFoot').textContent = `${a.name} · ${a.path}`;
+    };
+    card.addEventListener('dragstart', (ev) => {
+      MDND = a;
+      ev.dataTransfer.effectAllowed = 'copy';
+      // 必须 setData，否则 Firefox 不开拖拽；内容给个可读的兜底文本
+      ev.dataTransfer.setData('text/plain', a.path);
+      card.classList.add('dragging');
+    });
+    card.addEventListener('dragend', () => { card.classList.remove('dragging'); MDND = null; });
+  });
+}
+
+// 插一段素材到视频轨。`atTl` 是剪辑轴上的位置；不给就用播放头。
+// 语义是剪映的「插入」：后面的画面整体后移，旁白不跟——后端会在提醒里说清这一点。
+async function insertAsset(a, atTl) {
+  if (!a || !DATA) { $('err').textContent = '先打开一个作业'; return; }
+  const dur = Number(a.dur) || 0;
+  if (dur <= 0) {
+    $('err').textContent = '这个素材读不出时长，插不进来（文件可能被移走了）';
+    return;
+  }
+  let at = atTl == null ? srcToTl($('v').currentTime) : atTl;
+  if (at == null) {
+    $('err').textContent = '播放头停在一段已经剪掉的画面里，先拖到要插的位置（或者用「＋」）';
+    return;
+  }
+  at = +Math.max(0, at).toFixed(3);
+  const j = await op({
+    op: 'insert', at, media: 'ext:' + a.id, path: a.path,
+    media_dur: +dur.toFixed(3), in: 0, out: +dur.toFixed(3),
+  });
+  if (!j || !j.ok) return;
+  $('libFoot').textContent = `已把「${a.name}」${dur.toFixed(1)}s 插到 ${at.toFixed(2)}s`
+    + '，后面的画面后移了（旁白不会跟着动，见时间线下方的提醒）';
+}
+
+// 往音频轨摆一段。`atTl` 是落点，不给就摆在播放头。
+// 视频素材也能摆进来——取的是它的原声，这正是「分离原声」背后同一个动作。
+async function addAudioAsset(a, atTl) {
+  if (!a || !DATA) { $('err').textContent = '先打开一个作业'; return; }
+  const dur = Number(a.dur) || 0;
+  if (dur <= 0) {
+    $('err').textContent = '这个素材读不出时长，摆不上去（文件可能被移走了）';
+    return;
+  }
+  const at = Math.max(0, atTl == null ? (srcToTl($('v').currentTime) || 0) : atTl);
+  // 默认铺到片尾为止：给这段片子配音，头一条就该是全长，而不是放 5 秒还得再拖。
+  // 用 `DATA.duration`（画面总长）而不是 AXIS：旁白比画面长时 AXIS 会被拉大，
+  // 拿它算会让音频块铺到「没有画面的地方」。
+  const out = +Math.min(dur, Math.max(0.5, (DATA.duration || AXIS) - at)).toFixed(3);
+  const j = await run({ action: 'apply', track: 'audio', ops: [{
+    op: 'add_audio', media: 'ext:' + a.id, path: a.path,
+    media_dur: +dur.toFixed(3), start: +at.toFixed(3), in: 0, out,
+  }]});
+  if (j && j.ok) {
+    $('libFoot').textContent = `「${a.name}」${out.toFixed(1)}s 摆到 ${at.toFixed(2)}s`;
+  }
+}
+
+// 分离原声：把这段的原声搬到音频轨（取同一段源片区间），再把画面这段静音。
+// 两步而不是一个跨轨 op：两条轨各有撤销栈，用户能分别撤——合成一个原子 op 的话，
+// 「只想撤回静音」或「只想撤回音频」就都做不到了。
+async function detachAudio() {
+  const c = selectedClip();
+  if (!c || !c.path) { $('err').textContent = '先选一段有画面、且能找到源文件的片段'; return; }
+  const j = await run({ action: 'apply', track: 'audio', ops: [{
+    op: 'add_audio', media: 'detach:' + c.id, path: c.path,
+    media_dur: +(+c.out).toFixed(3), start: +(+c.start).toFixed(3),
+    in: +(+c.in).toFixed(3), out: +(+c.out).toFixed(3),
+  }]});
+  if (!j || !j.ok) return;
+  const k = await run({ action: 'apply', ops: [{ op: 'set_mute', clip: c.id }] });
+  if (k && k.ok) {
+    $('note').textContent = '原声已分离到音频轨，这段画面静音了。音频块能单独拖着挪、'
+      + '单独调音量；视频轨和音频轨的「撤」各管各的。';
+  }
+}
+
+function toggleMed(force) {
+  const hide = force == null ? !document.body.classList.contains('nomed') : !!force;
+  document.body.classList.toggle('nomed', hide);
+  try { localStorage.setItem('vu_medhide', hide ? '1' : '0'); } catch (e) { /* 隐私模式下会抛，不影响用 */ }
+  // 预览区变宽变窄了，刻度的可见区间要重算（PPS 不动，用户缩放不能被这个抢走）
+  setTimeout(() => { if (DATA) { renderRuler(); syncHead(); } }, 0);
+}
+
+// ---------- 导入：浏览器拿不到本地真实路径，所以自己做个小目录浏览器 ----------
+let IMPCWD = '';
+
+async function impOpen() {
+  $('imp').style.display = '';
+  IMPCWD = DIR || localStorage.getItem('vu_root') || '';
+  if (!IMPCWD) {
+    const j = await (await fetch('/api/roots')).json().catch(() => ({}));
+    IMPCWD = (j.roots && j.roots[0] && j.roots[0].path) || '';
+  }
+  impLoad(IMPCWD);
+}
+
+async function impLoad(p) {
+  const box = $('impList');
+  $('impDir').value = p || '';
+  box.innerHTML = '<div class="impMsg">读取中…</div>';
+  try {
+    const j = await (await fetch('/api/fs?path=' + encodeURIComponent(p || ''))).json();
+    if (j.error) throw new Error(j.error);
+    IMPCWD = j.cwd;
+    $('impDir').value = j.cwd;
+    const dirs = (j.dirs || []).filter(d => !d.name.startsWith('.'));
+    const files = (j.files || []).filter(f => f.kind === 'video' || f.kind === 'audio');
+    const rows = [];
+    if (j.parent) rows.push(`<div class="impRow dir" data-p="${esc(j.parent)}">
+        <span class="ic">↑</span><span class="nmx">上一层</span></div>`);
+    rows.push(...dirs.map(d => `<div class="impRow dir" data-p="${esc(d.path)}">
+        <span class="ic">▸</span><span class="nmx">${esc(d.name)}</span></div>`));
+    rows.push(...files.map(f => `<div class="impRow" data-f="${esc(f.path)}">
+        <span class="ic">${f.kind === 'audio' ? '♪' : '▤'}</span><span class="nmx">${esc(f.name)}</span>
+        <span class="sz">${esc(f.size || '')}</span></div>`));
+    if (!dirs.length && !files.length && !j.parent) rows.push('<div class="impMsg">这个目录里没有音视频</div>');
+    box.innerHTML = rows.join('');
+    box.querySelectorAll('.impRow[data-p]').forEach(el => { el.onclick = () => impLoad(el.dataset.p); });
+    box.querySelectorAll('.impRow[data-f]').forEach(el => { el.onclick = () => impAdd(el.dataset.f); });
+  } catch (e) {
+    box.innerHTML = `<div class="impMsg">${esc(e.message)}</div>`;
+  }
+}
+
+async function impAdd(path) {
+  const box = $('impList');
+  box.innerHTML = '<div class="impMsg">正在登记…</div>';
+  try {
+    const r = await fetch('/api/library/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Req': 'local' },
+      body: JSON.stringify({ path }),
+    });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    $('imp').style.display = 'none';
+    await libLoad();
+    $('libFoot').textContent = `已导入「${j.item.name}」${(Number(j.item.dur) || 0).toFixed(1)}s`;
+  } catch (e) {
+    box.innerHTML = `<div class="impMsg">导入失败：${esc(e.message)}</div>`;
+  }
+}
+
+$('btnImport').onclick = impOpen;
+$('btnMedHide').onclick = () => toggleMed(true);
+$('btnMed').onclick = () => toggleMed();
+$('libQ').oninput = libRender;
+$('libReload').onclick = libLoad;
+$('impClose').onclick = () => { $('imp').style.display = 'none'; };
+$('impGo').onclick = () => impLoad($('impDir').value.trim());
+$('impDir').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); impLoad($('impDir').value.trim()); }
+});
+$('impUp').onclick = () => {
+  const p = IMPCWD.replace(/[\\/][^\\/]+[\\/]?$/, '');
+  if (p) impLoad(p);
+};
+
+// ---------- 时间换算 ----------
+
+function seek(t) {
+  const v = $('v');
+  if (!v.src) return;
+  v.currentTime = Math.max(0, Math.min(t, (v.duration || AXIS) - 0.02));
+  updateClock();
+  syncHead();
+  applyPreviewAudio();
+}
+
+// 源片时间 ⇄ 剪辑轴时间。多段时两者不相等（中间剪掉的部分在轴上没有位置），
+// 播放器播的是**源片**，所以播放头和点击都要换算。
+function videoClips() {
+  const t = DATA && DATA.tracks.find(x => x.type === 'video');
+  return (t && t.clips) || [];
+}
+function srcToTl(t) {
+  for (const c of videoClips()) {
+    const a = c.in || 0, b = c.out == null ? a + c.dur : c.out;
+    if (t >= a - 1e-6 && t < b - 1e-6) return c.start + (t - a) / (c.speed || 1);
+  }
+  return null;
+}
+function tlToSrc(t) {
+  const clips = videoClips();
+  for (const c of clips) if (t < c.start + c.dur - 1e-6) return (c.in || 0) + (t - c.start) * (c.speed || 1);
+  const last = clips[clips.length - 1];
+  return last ? (last.out == null ? (last.in || 0) + last.dur : last.out) : t;
+}
+
+// 预览也得跟着静音/音量走，否则「点了静音，画面还在响」——出片是对的，只是预览没听出来，
+// 用户会认为静音没生效。按**当前播到的这一段**套用它的 mute / gain_db。
+// 只是近似：出片走 ffmpeg 的 volume 滤镜；这里用浏览器音量，而且 <video> 上限就是 1，
+// 所以正增益在预览里听不出来（只能听出「变小」），负增益和静音是准的。
+function applyPreviewAudio() {
+  const v = $('v');
+  const t = v.currentTime;
+  let cur = null;
+  for (const k of videoClips()) {
+    const a = k.in || 0, b = k.out == null ? a + k.dur : k.out;
+    if (t >= a - 1e-6 && t < b - 1e-6) { cur = k; break; }
+  }
+  const g = cur ? (Number(cur.gain_db) || 0) : 0;
+  v.muted = !!(cur && cur.mute);
+  // 0dB 时直接给 1，别让浮点误差把正常音量压掉一点点
+  v.volume = v.muted ? 0 : (g === 0 ? 1 : Math.min(1, Math.pow(10, g / 20)));
+}
+
+function syncHead() {
+  if (!DATA) return;
+  const tl = srcToTl($('v').currentTime);
+  const ph = $('playhead');
+  if (tl == null) { ph.style.opacity = '.15'; return; }
+  ph.style.opacity = '1';
+  ph.style.left = (GUT + tl * PPS).toFixed(2) + 'px';
+}
+
+// 播放头跑出视口时把时间线跟着推过去（只在播放中，避免和手动滚动打架）
+function followHead(t) {
+  const tl = $('tl');
+  const x = GUT + t * PPS;
+  const vw = tl.clientWidth;
+  if (x < tl.scrollLeft + GUT + 10) tl.scrollLeft = Math.max(0, x - GUT - 60);
+  else if (x > tl.scrollLeft + vw - 40) tl.scrollLeft = x - vw + 120;
+}
+
+// 播放时跳过剪掉的片段：否则「裁完看不出效果」——画面还是原片一路播下去。
+// 这一条是 P2 能不能用来判断剪辑对不对的关键，不是锦上添花。
+function skipCut() {
+  if (!$('skipCut').checked || !DATA) return;
+  const v = $('v');
+  const t = v.currentTime;
+  if (srcToTl(t) != null) return;
+  const next = videoClips().find(c => (c.in || 0) > t + 1e-3);
+  if (next) {
+    v.currentTime = (next.in || 0) + 0.001;
+    updateClock(); syncHead();
+  } else if (!v.paused) {
+    v.pause();
+  }
+}
+
+// ---------- 绑定 ----------
+
+const v = $('v');
+v.addEventListener('timeupdate', () => {
+  updateClock(); syncHead(); skipCut(); applyPreviewAudio();
+  // 播放头跑出视口就把时间线推过去，长片不用手动追
+  if (!v.paused) { const t = srcToTl(v.currentTime); if (t != null) followHead(t); }
+});
+v.addEventListener('seeked', () => { updateClock(); syncHead(); applyPreviewAudio(); });
+window.addEventListener('resize', () => { renderRuler(); syncHead(); });
+// 横向滚动时刻度要跟着换：只画看得见那一段
+$('tl').addEventListener('scroll', () => { renderRuler(); syncHead(); }, { passive: true });
+
+// Ctrl+滚轮缩放（锚在鼠标处）、Alt+滚轮横向平移 —— 跟剪映一致
+$('tl').addEventListener('wheel', (e) => {
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    setPPS(PPS * (e.deltaY < 0 ? 1.14 : 1 / 1.14), e.clientX);
+  } else if (e.altKey) {
+    e.preventDefault();
+    $('tl').scrollLeft += e.deltaY;
+  }
+}, { passive: false });
+
+// 拖动播放头 / 点刻度尺 scrub
+function scrubTo(clientX) {
+  const t = snapT(xToTime(clientX));
+  seek(tlToSrc(t));
+  const tip = $('scrubTip');
+  tip.style.display = 'block';
+  tip.textContent = fmt(t) + 's';
+  tip.style.left = (GUT + t * PPS).toFixed(2) + 'px';
+  return t;
+}
+function scrubStart(ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  scrubTo(ev.clientX);
+  const mv = (e) => scrubTo(e.clientX);
+  const up = () => {
+    document.removeEventListener('pointermove', mv);
+    document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointercancel', up);
+    $('scrubTip').style.display = 'none';
+  };
+  document.addEventListener('pointermove', mv);
+  document.addEventListener('pointerup', up, { once: true });
+  document.addEventListener('pointercancel', up, { once: true });
+}
+$('phGrip').addEventListener('pointerdown', scrubStart);
+$('ruler').addEventListener('pointerdown', scrubStart);
+
+// 双击字幕块原地改字。比「点块 → 跑右栏 → 输入 → 点改」少两步，剪映也是这么干的
+function onCueDbl(ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  let el = ev.currentTarget;
+  const id = el.dataset.clip;
+  const c = subCues().find(x => x.id === id);
+  if (!c) return;
+  // 双击前的两次 pointerup 可能已经重画过轨道，旧节点被换掉了 —— 按 id 找回新的
+  if (!document.contains(el)) {
+    el = document.querySelector(`.clip[data-clip="${id}"][data-track="subtitle"]`);
+    if (!el) return;
+  }
+  if (el.querySelector('input.ce')) return;
+  el.classList.add('editing');
+  const old = c.text || '';
+  const inp = document.createElement('input');
+  inp.className = 'ce';
+  inp.value = old;
+  inp.maxLength = 40;
+  el.appendChild(inp);
+  inp.focus();
+  inp.select();
+  let done = false;
+  const fin = (commit) => {
+    if (done) return;
+    done = true;
+    const val = inp.value.trim();
+    inp.remove();
+    el.classList.remove('editing');
+    if (!commit || !val || val === old) return;
+    sop({ op: 'set_text', clip: id, text: val });
+  };
+  inp.addEventListener('keydown', (e) => {
+    e.stopPropagation();          // 别让空格/Delete 冒到全局快捷键上
+    if (e.key === 'Enter') { e.preventDefault(); fin(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); fin(false); }
+  });
+  inp.addEventListener('blur', () => fin(true));
+  inp.addEventListener('pointerdown', (e) => e.stopPropagation());
+}
+
+// 跳上一/下一刀口：长片里靠鼠标找切点比拖动省事
+function jumpCut(dir) {
+  const t = srcToTl(v.currentTime);
+  const cur = t == null ? 0 : t;
+  const cuts = [...new Set(cutPoints())].sort((a, b) => a - b);
+  const next = dir > 0
+    ? cuts.find(x => x > cur + 0.02)
+    : [...cuts].reverse().find(x => x < cur - 0.02);
+  if (next != null) seek(tlToSrc(next));
+}
+
+$('btnZoomIn').onclick = () => zoomBy(1.4);
+$('btnZoomOut').onclick = () => zoomBy(1 / 1.4);
+$('btnZoomFit').onclick = fitPPS;
+$('zoomR').oninput = () => {
+  const r = $('tl').getBoundingClientRect();
+  setPPS(zoomFromSlider(+$('zoomR').value), r.left + r.width / 2);
+};
+$('hintTg').onclick = () => $('plHint').classList.toggle('open');
+$('btnSwitch').onclick = () => {
+  const root = $('root').value.trim() || localStorage.getItem('vu_root') || '';
+  location.search = root ? '?root=' + encodeURIComponent(root) : '';
+};
+
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  // [ 开关素材库：任何时候都能用，不用先打开作业
+  if (e.key === '[') { e.preventDefault(); toggleMed(); return; }
+  if (!v.src || !DATA) return;
+  const meta = e.ctrlKey || e.metaKey;
+  if (meta && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    run({ action: e.shiftKey ? 'redo' : 'undo' });
+    return;
+  }
+  if (meta && e.key.toLowerCase() === 'y') { e.preventDefault(); run({ action: 'redo' }); return; }
+  // Ctrl+B / Ctrl+K：剪映和 Pr 的分割键，两个都认
+  if (meta && (e.key.toLowerCase() === 'b' || e.key.toLowerCase() === 'k')) {
+    e.preventDefault(); doSplit(); return;
+  }
+  if (e.code === 'Space') {
+    e.preventDefault();
+    // 空格：暂停/继续。播到被剪掉的区间时先跳出去再播
+    if (v.paused) { skipCut(); v.play(); } else v.pause();
+  }
+  if (e.code === 'ArrowLeft') { e.preventDefault(); seek(v.currentTime - (e.shiftKey ? 1 : 0.1)); }
+  if (e.code === 'ArrowRight') { e.preventDefault(); seek(v.currentTime + (e.shiftKey ? 1 : 0.1)); }
+  if (e.code === 'ArrowUp') { e.preventDefault(); jumpCut(-1); }
+  if (e.code === 'ArrowDown') { e.preventDefault(); jumpCut(1); }
+  if (e.key === '=' || e.key === '+') { e.preventDefault(); zoomBy(1.4); }
+  if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomBy(1 / 1.4); }
+  if (e.key === 's' || e.key === 'S') {
+    e.preventDefault();
+    SNAP = !SNAP;
+    $('note').textContent = SNAP ? '吸附：开（拖到刀口附近会自动贴齐）' : '吸附：关（可以放在任意位置）';
+  }
+  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); doDelete(); }
+});
+
+function selectedClip() {
+  if (!SEL || SEL.track !== 'video') return null;
+  const tr = DATA && DATA.tracks.find(t => t.type === 'video');
+  return tr && tr.clips.find(x => x.id === SEL.id);
+}
+
+function doSplit() {
+  const c = selectedClip();
+  if (!c) { $('err').textContent = '先点一下要切的那段'; return; }
+  const tl = srcToTl(v.currentTime);
+  if (tl == null) {
+    // 播放头停在被剪掉的区间里，轴上没有这个位置——split 的 at 是轴上时间，给了也是错的
+    $('err').textContent = '播放头停在一段已经剪掉的画面里，先拖到要切的位置再切';
+    return;
+  }
+  op({ op: 'split', clip: c.id, at: +tl.toFixed(3) });
+}
+
+function doDelete() {
+  if (SEL && SEL.track === 'subtitle') {
+    const cue = selectedCue();
+    if (!cue) { $('err').textContent = '先点一下要删的那条字幕'; return; }
+    sop({ op: 'delete_cue', clip: cue.id });
+    return;
+  }
+  if (SEL && SEL.track === 'audio') {
+    const a = audioClips().find(x => x.id === SEL.id);
+    if (!a) { $('err').textContent = '先点一下要删的音频块'; return; }
+    eop({ op: 'delete_audio', clip: a.id });
+    return;
+  }
+  const c = selectedClip();
+  if (!c) { $('err').textContent = '先点一下要删的那段'; return; }
+  op({ op: 'delete', clip: c.id });
+}
+
+function doMove(delta) {
+  const c = selectedClip();
+  if (!c) { $('err').textContent = '先点一下那段'; return; }
+  const clips = videoClips();
+  const i = clips.findIndex(x => x.id === c.id);
+  const to = i + delta;
+  if (to < 0 || to >= clips.length) return;
+  op({ op: 'move', clip: c.id, to_index: to });
+}
+
+$('btnLeft').onclick = () => doMove(-1);
+$('btnRight').onclick = () => doMove(1);
+$('btnSplit').onclick = doSplit;
+$('btnDel').onclick = doDelete;
+$('btnUndo').onclick = () => run({ action: 'undo' });
+$('btnRedo').onclick = () => run({ action: 'redo' });
+$('btnRebase').onclick = () => {
+  if (!confirm('把当前画面当成新起点，撤销历史会清空。继续？')) return;
+  run({ action: 'rebase' });
+};
+$('btnExport').onclick = async () => {
+  const j = await run({ action: 'export' });
+  if (j && j.ok) {
+    const s = (j.project && j.project.subs) || {};
+    $('note').textContent = `已导出 ${j.segments} 段到 edl.json`
+      + (s.edited ? ` + ${s.count} 条字幕到 subs.json` : '')
+      + '（原文件备份在 .work/edl.before-edit.json）。要出片直接点右上角「出成片」。';
+  }
+};
+$('btnSetIO').onclick = () => {
+  const c = selectedClip();
+  if (!c) return;
+  const a = parseFloat($('inVal').value), b = parseFloat($('outVal').value);
+  if (!isFinite(a) || !isFinite(b)) { $('err').textContent = '入点/出点要填数字'; return; }
+  // 两条一起发：一条批量要么全成要么全不成，不会出现「入点改了出点没改」的半截状态
+  run({ action: 'apply', ops: [
+    { op: 'trim', clip: c.id, edge: 'in', to: a },
+    { op: 'trim', clip: c.id, edge: 'out', to: b },
+  ] });
+};
+
+// ---------- 转场 ----------
+
+function selectedVideo() {
+  if (!SEL || SEL.track !== 'video') return null;
+  return videoClips().find(x => x.id === SEL.id) || null;
+}
+
+$('btnTrans').onclick = () => {
+  const c = selectedVideo();
+  if (!c) { $('err').textContent = '先点一下要加转场的那段（转场算在它和下一段之间）'; return; }
+  const dur = parseFloat($('transDur').value);
+  if (!isFinite(dur)) { $('err').textContent = '转场时长要填数字'; return; }
+  op({ op: 'add_transition', clip: c.id, type: $('transType').value, dur });
+};
+$('btnTransDel').onclick = () => {
+  const c = selectedVideo();
+  if (!c) return;
+  op({ op: 'remove_transition', clip: c.id });
+};
+
+// ---------- 音频轨 ----------
+
+function selectedAudio() {
+  if (!SEL || SEL.track !== 'audio') return null;
+  return audioClips().find(x => x.id === SEL.id) || null;
+}
+
+$('btnAudApply').onclick = () => {
+  const a = selectedAudio();
+  if (!a) { $('err').textContent = '先点一下要改的音频块'; return; }
+  const s = parseFloat($('audStart').value);
+  const i = parseFloat($('audIn').value);
+  const o = parseFloat($('audOut').value);
+  if (!isFinite(s) || !isFinite(i) || !isFinite(o)) {
+    $('err').textContent = '起点和取段都要填数字';
+    return;
+  }
+  // 三条一起发：一批要么全成要么全不成，不会出现「起点改了取段没改」的半截状态
+  eops([
+    { op: 'move_audio', clip: a.id, start: s },
+    { op: 'trim_audio', clip: a.id, edge: 'in', to: i },
+    { op: 'trim_audio', clip: a.id, edge: 'out', to: o },
+  ]);
+};
+
+$('btnAudDel').onclick = () => doDelete();
+
+$('audGain').oninput = () => {
+  const v = +$('audGain').value;
+  $('audGainVal').textContent = `${v > 0 ? '+' : ''}${v} dB`;
+};
+$('audGain').onchange = () => {
+  const a = selectedAudio();
+  if (a) eop({ op: 'set_gain', clip: a.id, gain_db: +$('audGain').value });
+};
+
+// ---------- 视频段的自带原声 ----------
+
+$('btnDetach').onclick = detachAudio;
+
+$('vidGain').oninput = () => {
+  const v = +$('vidGain').value;
+  $('vidGainVal').textContent = `${v > 0 ? '+' : ''}${v} dB`;
+};
+$('vidGain').onchange = () => {
+  const c = selectedClip();
+  if (c) op({ op: 'set_gain', clip: c.id, gain_db: +$('vidGain').value });
+};
+$('vidMute').onchange = () => {
+  const c = selectedClip();
+  if (c) op({ op: 'set_mute', clip: c.id, mute: $('vidMute').checked });
+};
+
+// ---------- 字幕 ----------
+
+function selectedCue() {
+  if (!SEL || SEL.track !== 'subtitle') return null;
+  return subCues().find(x => x.id === SEL.id) || null;
+}
+
+$('btnSubApply').onclick = () => {
+  const c = selectedCue();
+  if (!c) { $('err').textContent = '先点一下要改的那条字幕'; return; }
+  const text = $('subText').value.trim();
+  const a = parseFloat($('subStart').value), b = parseFloat($('subEnd').value);
+  if (!text) { $('err').textContent = '字幕不能是空的——想删这条请点「删除这条」'; return; }
+  if (!isFinite(a) || !isFinite(b)) { $('err').textContent = '起止时间要填数字'; return; }
+  const opsToGo = [];
+  if (text !== (c.text || '')) opsToGo.push({ op: 'set_text', clip: c.id, text });
+  if (Math.abs(a - c.start) > 1e-3 || Math.abs(b - c.end) > 1e-3)
+    opsToGo.push({ op: 'retime', clip: c.id, start: a, end: b });
+  if (!opsToGo.length) { $('note').textContent = '文字和时间都没变'; return; }
+  run({ action: 'apply', track: 'subtitle', ops: opsToGo });
+};
+
+$('btnSubAdd').onclick = () => {
+  const tl = srcToTl(v.currentTime);
+  const at = tl == null ? 0 : tl;
+  const start = +at.toFixed(2);
+  const end = +Math.min(AXIS, start + 2).toFixed(2);
+  if (end - start < 0.3) {
+    $('err').textContent = '播放头太靠片尾了，往后放不了 2 秒——先把播放头拖到中间';
+    return;
+  }
+  sop({ op: 'add_cue', start, end, text: $('subText').value.trim() || '新字幕' });
+};
+
+$('btnSubDel').onclick = () => {
+  const c = selectedCue();
+  if (!c) { $('err').textContent = '先点一下要删的那条字幕'; return; }
+  sop({ op: 'delete_cue', clip: c.id });
+};
+
+$('btnSubReset').onclick = () => {
+  if (!confirm('删掉 subs.json，字幕回到「按旁白自动生成」。改过的字幕会丢，继续？')) return;
+  run({ action: 'reset_subs' });
+};
+
+// ---------- AI 一句话改 ----------
+// 只显示最后一轮，不做聊天气泡。AIHIST 只用来让模型知道「再往前一点」指的是谁。
+let AIHIST = [];
+let AIPLAN = null;          // 待确认的提案（模糊指令才用得上）
+
+function aiRender(j) {
+  AIPLAN = j && j.confirm ? j : null;
+  const out = [];
+  if (j.reply) out.push(`<div class="${j.error ? 'bad' : 'say'}">${esc(j.reply)}</div>`);
+  if (j.error && j.reply !== j.error) out.push(`<div class="bad">${esc(j.error)}</div>`);
+  if ((j.describes || []).length)
+    out.push(j.describes.map(d => `<div class="op">${esc(d)}</div>`).join(''));
+  if ((j.diff || []).length)
+    out.push('<div class="diffs">' + j.diff.map(d =>
+      `<span class="k">${esc(d.k)}</span><span class="v">${esc(d.a)} → <b>${esc(d.b)}</b></span>`
+    ).join('') + '</div>');
+  if ((j.notes || []).length)
+    out.push(`<div class="muted" style="font-size:11px;margin-top:5px">${esc(j.notes.join('；'))}</div>`);
+  if (j.confirm)
+    out.push('<div class="btns"><button class="tiny primary" id="aiGo">就这么改</button>'
+      + '<button class="tiny" id="aiNo">算了</button></div>');
+  else if (j.applied)
+    out.push('<div class="btns"><button class="tiny" id="aiUndo">撤销这次</button></div>');
+  $('aiOut').innerHTML = out.join('');
+  if ($('aiGo')) $('aiGo').onclick = aiTakeOffer;
+  if ($('aiNo')) $('aiNo').onclick = () => { AIPLAN = null; $('aiOut').innerHTML = ''; };
+  if ($('aiUndo')) $('aiUndo').onclick = () => aiUndo(j.track || 'video');
+}
+
+async function aiSend() {
+  const text = $('aiText').value.trim();
+  if (!text) { $('aiHint').textContent = '先写一句要改什么'; return; }
+  if (!DIR) { $('err').textContent = '先打开一个作业'; return; }
+  if (BUSY) return;
+  BUSY = true;
+  $('btnAiSend').disabled = true;
+  $('aiHint').textContent = 'AI 正在想…（本地模型，几秒到十几秒）';
+  $('aiOut').innerHTML = '<div class="muted">…</div>';
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Req': 'local' },
+      body: JSON.stringify({ dir: DIR, text, history: AIHIST,
+                             sel: SEL && SEL.id ? { id: SEL.id, track: SEL.track } : null }),
+    });
+    const j = await r.json();
+    AIHIST.push({ role: 'user', content: text });
+    if (j.reply) AIHIST.push({ role: 'assistant', content: j.reply });
+    if (AIHIST.length > 8) AIHIST = AIHIST.slice(-8);
+    aiRender(j);
+    // AI 落地后服务端会带回新时间线，整份替换（和点按钮走同一条路）
+    if (j.project) applyProject(j.project);
+  } catch (e) {
+    $('aiOut').innerHTML = `<div class="bad">请求失败：${esc(e.message)}</div>`;
+  } finally {
+    BUSY = false;
+    $('btnAiSend').disabled = false;
+    $('aiHint').textContent = 'Enter 发送，Shift+Enter 换行';
+    $('aiText').focus();
+  }
+}
+
+async function aiTakeOffer() {
+  if (!AIPLAN) return;
+  const p = AIPLAN;
+  AIPLAN = null;
+  const j = await run({ action: 'apply', track: p.track, ops: p.ops });
+  if (j && j.ok) {
+    $('aiOut').innerHTML = '<div class="say">已按上面改了。</div>'
+      + '<div class="btns"><button class="tiny" id="aiUndo">撤销这次</button></div>';
+    $('aiUndo').onclick = () => aiUndo(p.track);
+  }
+}
+
+async function aiUndo(track) {
+  const j = await run({ action: 'undo', track: track || 'video' });
+  if (j && j.ok) $('aiOut').innerHTML = '<div class="muted">已撤销。</div>';
+}
+
+$('btnAiSend').onclick = aiSend;
+$('aiText').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); aiSend(); }
+});
+
+// ---------- 出成片 ----------
+
+let RJOB = '', RTIMER = 0;
+
+function rpSteps(steps) {
+  $('rpSteps').innerHTML = (steps || []).map(s => {
+    const cls = s.status === 'done' ? 'done' : (s.status === 'running' ? 'running'
+      : (s.status === 'failed' ? 'failed' : ''));
+    const tail = s.status === 'running' && s.pct != null ? ` ${Math.round(s.pct)}%`
+      : (s.status === 'skipped' ? ' · 跳过' : (s.status === 'failed' ? ' · 失败' : ''));
+    return `<div class="st ${cls}"><span class="dot"></span>${esc(s.label)}${tail}</div>`;
+  }).join('');
+}
+
+async function doRender() {
+  if (!DIR) { $('err').textContent = '先打开一个作业'; return; }
+  $('err').textContent = '';
+  $('note').textContent = '';
+  $('rp').style.display = '';
+  $('rpTitle').textContent = '出成片';
+  $('rpTime').textContent = '';
+  $('rpBar').style.width = '0%';
+  $('rpSteps').innerHTML = '<div class="st running"><span class="dot"></span>导出工程…</div>';
+  $('rpLog').textContent = '';
+  $('btnRpPlay').style.display = 'none';
+  $('btnRpOpen').style.display = 'none';
+  $('btnRpCancel').style.display = '';
+  $('btnRender').disabled = true;
+  try {
+    const r = await fetch('/api/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Req': 'local' },
+      body: JSON.stringify({ dir: DIR }),
+    });
+    const j = await r.json();
+    if (j.error) {
+      $('rpTitle').textContent = '出不了片';
+      $('rpLog').textContent = j.error;
+      $('btnRpCancel').style.display = 'none';
+      $('btnRender').disabled = false;
+      return;
+    }
+    RJOB = j.id;
+    $('rpTitle').textContent = `出成片 · ${j.segments} 段 ${fmt(j.duration)}s`;
+    pollRender();
+  } catch (e) {
+    $('rpTitle').textContent = '出不了片';
+    $('rpLog').textContent = '请求失败：' + e.message;
+    $('btnRender').disabled = false;
+  }
+}
+
+async function pollRender() {
+  if (!RJOB) return;
+  let j = null;
+  try {
+    j = await (await fetch('/api/jobs/' + RJOB)).json();
+  } catch (e) {
+    RTIMER = setTimeout(pollRender, 1500);
+    return;
+  }
+  rpSteps(j.steps);
+  $('rpBar').style.width = (j.pct || 0) + '%';
+  $('rpTime').textContent = (j.elapsed || 0).toFixed(1) + 's';
+  $('rpLog').textContent = (j.logs || []).slice(-6).join('\n');
+  $('rpLog').scrollTop = $('rpLog').scrollHeight;
+
+  if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
+    $('btnRpCancel').style.display = 'none';
+    $('btnRender').disabled = false;
+    $('rp').style.display = '';                 // 收起过也弹回来：出完了得让人看见
+    if (j.status === 'done') {
+      $('rpTitle').textContent = '出片完成';
+      $('btnRpPlay').style.display = '';
+      $('btnRpOpen').style.display = '';
+      // 重新拉一遍工程：实际成片时长/字幕条数都变了，数字得跟上
+      loadProject();
+    } else {
+      $('rpTitle').textContent = j.status === 'cancelled' ? '已取消' : '出片失败';
+    }
+    return;
+  }
+  RTIMER = setTimeout(pollRender, 800);
+}
+
+$('btnRender').onclick = doRender;
+$('btnRpCancel').onclick = async () => {
+  if (!RJOB) return;
+  await fetch('/api/jobs/' + RJOB + '/cancel', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Req': 'local' },
+    body: '{}',
+  });
+};
+$('btnRpClose').onclick = () => { $('rp').style.display = 'none'; };
+$('btnRpPlay').onclick = () => { if (RJOB) window.open('/api/jobs/' + RJOB + '/file/final.mp4', '_blank'); };
+$('btnRpOpen').onclick = async () => {
+  if (!DIR) return;
+  await fetch('/api/reveal', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Req': 'local' },
+    body: JSON.stringify({ path: DIR }),
+  });
+};
+
+$('btnHome').onclick = () => { location.href = '/'; };
+$('scan').onclick = scan;
+$('root').addEventListener('keydown', e => { if (e.key === 'Enter') scan(); });
+
+// 上次把素材库收起了就还收起——换个作业不该把人摆好的布局忘掉
+try {
+  if (localStorage.getItem('vu_medhide') === '1') document.body.classList.add('nomed');
+} catch (e) { /* 隐私模式下会抛，不影响用 */ }
+libLoad();
+
+if (DIR) loadProject(); else loadList();
+</script>
+</body>
+</html>
