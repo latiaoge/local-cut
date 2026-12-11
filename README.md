@@ -4,6 +4,16 @@
 
 方法论参考开源项目 [video-use](https://github.com/browser-use/video-use)，但**不是 fork**：改为 `faster-whisper` 本地转录（模型一次下载后离线可用）、中文硬字幕、开箱即用的 Web 界面 + 命令行双入口。
 
+## 界面预览
+
+**自动剪辑台** — 素材、声音、主题与旁白模块化配置，右侧实时监视器：
+
+![自动剪辑台主界面](images/auto-edit-main.png)
+
+**长片高光剪辑** — 长素材自动切片，逐条预览成片与出片体检报告：
+
+![长片高光剪辑结果](images/highlight-edit.png)
+
 ## 功能特性
 
 ### 1. 自动剪辑（短片 + 长片高光）
