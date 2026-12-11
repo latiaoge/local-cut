@@ -14,6 +14,10 @@
 
 ![长片高光剪辑结果](images/highlight-edit.png)
 
+**时间线剪辑** — 多轨编辑台（开发中），素材/字幕/音频分轨排布，右侧 AI 助手与成片参数面板：
+
+![时间线剪辑台](images/timeline-editor.jpg)
+
 ## 功能特性
 
 ### 1. 自动剪辑（短片 + 长片高光）
@@ -132,6 +136,7 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ├── web/                  # Web 界面与后端（server.py / pipeline.py / start.bat）
 ├── deploy/               # 部署、自检、离线打包脚本与部署文档
 ├── assets/               # 字体等静态资源
+├── images/               # README 界面预览截图
 ├── models/               # ASR 模型（Git LFS，部署脚本可自动下载）
 ├── ffmpeg/               # ffmpeg 便携版（Git LFS，部署脚本可自动下载）
 └── data/                 # 运行时数据（素材库 db、缩略图等，不入库）
