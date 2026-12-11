@@ -160,4 +160,9 @@ git lfs pull
 
 ## 许可
 
-方法论参考 [browser-use/video-use](https://github.com/browser-use/video-use)（MIT）。本项目为独立重写实现。
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（非商业许可）：
+
+- **允许**：个人学习、研究、测试、私人娱乐、爱好者/业余项目等非商业用途，可自由使用、修改、分发（须保留许可与版权声明）。
+- **商业使用需授权**：任何商业用途（收费产品/服务、企业生产经营、客户交付、SaaS 等）须事先获得作者书面许可。请通过 [GitHub @latiaoge](https://github.com/latiaoge) 联系洽谈。
+
+方法论参考 [browser-use/video-use](https://github.com/browser-use/video-use)（MIT），本项目为独立重写实现，非 fork；上游方法论不受版权保护，本项目未复制其代码。
