@@ -26,7 +26,7 @@ def default_out_dir() -> Path:
     """下载落盘位置：有「下载」文件夹就放里面，否则放临时目录。"""
     downloads = Path.home() / "Downloads"
     base = downloads if downloads.is_dir() else Path(tempfile.gettempdir())
-    return base / "video-use"
+    return base / "local-cut"
 
 
 class DownloadTask:

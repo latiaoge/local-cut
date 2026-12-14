@@ -306,27 +306,69 @@ def score_chips(chips: list[dict], quiet: list[tuple[float, float]],
     return chips
 
 
-def pick_chips(chips: list[dict], target: float, min_len: float = 0.8) -> list[dict]:
+def _hits(seg: dict, keep: list[tuple[float, float]]) -> bool:
+    """这一段跟「必须保留」的窗口有没有重叠。"""
+    return any(min(seg["end"], b) - max(seg["start"], a) > 1e-3 for a, b in keep)
+
+
+def split_keep(chips: list[dict],
+               keep: list[tuple[float, float]]) -> tuple[list[dict], list[dict]]:
+    """把必须保留的窗口从块里切出来，剩下的块照常参与挑。
+
+    不整块保留：用户说 10 秒就是 10 秒。块跨了边界（6.8-13.6 对 0-10）时，
+    窗口里那 3.2 秒进 forced，外面那 3.6 秒还能被挑进成片。
+    """
+    forced: list[dict] = []
+    rest: list[dict] = []
+    for c in chips:
+        alive = c.get("alive", 1.0)
+        pieces = [(c["start"], c["end"])]
+        for a, b in keep:
+            nxt = []
+            for p, q in pieces:
+                if q <= a or p >= b:
+                    nxt.append((p, q))
+                    continue
+                if p < a:
+                    nxt.append((p, a))
+                if q > b:
+                    nxt.append((b, q))
+                forced.append({"start": round(max(p, a), 3), "end": round(min(q, b), 3),
+                               "alive": alive})
+            pieces = nxt
+        rest += [{"start": round(p, 3), "end": round(q, 3), "alive": alive}
+                 for p, q in pieces if q - p > 1e-3]
+    return forced, rest
+
+
+def pick_chips(chips: list[dict], target: float, min_len: float = 0.8,
+               keep: list[tuple[float, float]] | None = None) -> list[dict]:
     """按 alive 从高到低挑到 target，再按时间排回去、挨着的并成一段。
 
     不追求「平均分布」：挑剪的目的是留下有动静的部分，不是把原片按时长抽样。
+    keep 是用户点名「这几秒不要剪」的窗口：先进成片，剩下的预算才给 alive 高的块。
     """
-    total = sum(c["end"] - c["start"] for c in chips)
-    if total <= target:
-        chosen = list(chips)
+    keep = keep or []
+    forced, pool = split_keep(chips, keep)
+    # 预算要减掉已经占掉的：说了保留 10 秒，就从目标里扣 10 秒，不是额外再长 10 秒
+    budget = max(0.0, target - sum(c["end"] - c["start"] for c in forced))
+    total = sum(c["end"] - c["start"] for c in pool)
+    chosen = list(forced)
+    if total <= budget:
+        chosen += pool
     else:
-        chosen, acc = [], 0.0
-        for c in sorted(chips, key=lambda x: (-x["alive"], x["start"])):
+        acc = 0.0
+        for c in sorted(pool, key=lambda x: (-x["alive"], x["start"])):
             d = c["end"] - c["start"]
             # 快到目标时别硬塞一块大的：超一点点可以，超太多就把成片撑长了
-            if acc >= target * 0.9 and acc + d > target * 1.06:
+            if acc >= budget * 0.9 and acc + d > budget * 1.06:
                 continue
             chosen.append(c)
             acc += d
-            if acc >= target:
+            if acc >= budget:
                 break
         if not chosen:
-            chosen = sorted(chips, key=lambda x: -x["alive"])[:1]
+            chosen = sorted(pool, key=lambda x: -x["alive"])[:1]
 
     chosen.sort(key=lambda x: x["start"])
     segs: list[dict] = []
@@ -335,13 +377,16 @@ def pick_chips(chips: list[dict], target: float, min_len: float = 0.8) -> list[d
             segs[-1]["end"] = c["end"]
         else:
             segs.append({"start": c["start"], "end": c["end"]})
-    segs = [s for s in segs if s["end"] - s["start"] >= min_len] or segs
+    # 太短的碎块并掉，但用户点名要的那几秒不能因为短就被丢
+    segs = [s for s in segs if s["end"] - s["start"] >= min_len or _hits(s, keep)] or segs
 
     # 并完之后可能又超了：从最后一段尾巴上收，宁可少留半秒也别让成片超长
     def kept() -> float:
         return sum(s["end"] - s["start"] for s in segs)
 
-    while len(segs) > 1 and kept() > target * 1.06 and segs[-1]["end"] - segs[-1]["start"] > min_len:
+    while (len(segs) > 1 and kept() > target * 1.06
+           and segs[-1]["end"] - segs[-1]["start"] > min_len
+           and not _hits(segs[-1], keep)):
         over = kept() - target
         segs[-1]["end"] = round(segs[-1]["end"] - min(over, 0.5), 3)
         if segs[-1]["end"] - segs[-1]["start"] < min_len:
@@ -349,8 +394,45 @@ def pick_chips(chips: list[dict], target: float, min_len: float = 0.8) -> list[d
     return [{"start": round(s["start"], 3), "end": round(s["end"], 3)} for s in segs]
 
 
+def protect(removed: list[dict], keep: list[tuple[float, float]]) -> list[dict]:
+    """把删除区间从「必须保留」的窗口里挖掉：用户说别剪的地方，一句都不许删。"""
+    if not keep:
+        return removed
+    out: list[dict] = []
+    for r in removed:
+        pieces = [(r["start"], r["end"])]
+        for a, b in keep:
+            nxt = []
+            for p, q in pieces:
+                if q <= a or p >= b:
+                    nxt.append((p, q))
+                    continue
+                if p < a:
+                    nxt.append((p, a))
+                if q > b:
+                    nxt.append((b, q))
+            pieces = nxt
+        out += [{**r, "start": round(p, 3), "end": round(q, 3)}
+                for p, q in pieces if q - p > 1e-3]
+    return out
+
+
+def keep_windows(total: float, head: float, tail: float) -> list[tuple[float, float]]:
+    """把「保留前 N 秒 / 后 N 秒」变成不重叠的时间窗口。超出原片长度时按原片算。"""
+    out: list[tuple[float, float]] = []
+    if head > 0:
+        out.append((0.0, min(head, total)))
+    if tail > 0:
+        out.append((max(0.0, total - tail), total))
+    # 头尾加起来超过原片：合成一整条，别留一段负长度的交集
+    if len(out) == 2 and out[0][1] >= out[1][0]:
+        return [(0.0, total)]
+    return out
+
+
 def _write_edl(edit_dir: Path, video: Path, total: float, segments: list[dict],
-               topic: str, mute: dict) -> Path:
+               topic: str, mute: dict, keep: list[tuple[float, float]] | None = None,
+               model: str = "mute") -> Path:
     edl = {
         "source": str(video),
         "duration": total,
@@ -359,15 +441,20 @@ def _write_edl(edit_dir: Path, video: Path, total: float, segments: list[dict],
         "gaps": [],
         "topic": topic or None,
         # 没有模型参与，但 edl 的字段形状保持不变：下游（render/audit/编辑器）只认结构
-        "llm": {"mode": "none", "model": "mute"},
+        "llm": {"mode": "none", "model": model},
         "mute": mute,
     }
+    if keep:
+        # 记下「用户点名不许剪」的窗口：后面「旁白说完收画面」要用它避开，
+        # 不然刚保住的 10 秒会被当成多余尾巴裁掉
+        edl["keep"] = [{"start": round(a, 3), "end": round(b, 3)} for a, b in keep]
     out = edit_dir / "edl.json"
     out.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
     return out
 
 
-def write_mute_plan(cfg: dict, video: Path, edit_dir: Path, topic: str) -> None:
+def write_mute_plan(cfg: dict, video: Path, edit_dir: Path, topic: str,
+                    head: float = 0.0, tail: float = 0.0) -> None:
     """静音路的 EDL：短片整条保留，长片按镜头挑。
 
     用户关掉原片声音时，要的是「画面照原样、声音由旁白定」。这条路上 ASR 只剩副作用：
@@ -381,11 +468,19 @@ def write_mute_plan(cfg: dict, video: Path, edit_dir: Path, topic: str) -> None:
 
     short = float(cfg.get("plan", {}).get("short_keep") or SHORT_KEEP)
     target = float(cfg.get("plan", {}).get("mute_target") or MUTE_TARGET)
+    # 用户点名的头/尾秒数 → 时间窗口。短片整条都在窗口里，记进 edl 只为下游不乱裁
+    keep = keep_windows(total, head, tail)
+    if keep:
+        print("  说法里读出：" + "、".join(f"保留 {a:.1f}-{b:.1f}s" for a, b in keep)
+              + "（这几秒不参与挑剪，也不再算进「画面不动」）")
+        if sum(b - a for a, b in keep) >= target:
+            print(f"  [注意] 要保留的 {sum(b - a for a, b in keep):.1f}s 已经够 {target:.0f}s 目标，"
+                  "成片就只有这几段")
 
     if total <= max(short, target):
         segs = [{"start": 0.0, "end": round(total, 3)}]
         out = _write_edl(edit_dir, video, total, segs, topic,
-                         {"mode": "keep", "target": target, "kept": round(total, 3)})
+                         {"mode": "keep", "target": target, "kept": round(total, 3)}, keep)
         print(f"不转写：这条只有 {total:.1f}s，整条保留（短片不切，关掉原片声音就不按人声剪）")
         print(f"→ {out}")
         return
@@ -405,7 +500,7 @@ def write_mute_plan(cfg: dict, video: Path, edit_dir: Path, topic: str) -> None:
     quiet = quiet_spans(cfg, video, total)
     frozen = frozen_spans(cfg, video, total)
     chips = score_chips(chips_of(sh), quiet, frozen)
-    segs = pick_chips(chips, target)
+    segs = pick_chips(chips, target, keep=keep)
     kept = sum(s["end"] - s["start"] for s in segs)
     dropped = max(0.0, total - kept)
     dead = sum((c["end"] - c["start"]) * (1 - c["alive"]) for c in chips)
@@ -417,9 +512,116 @@ def write_mute_plan(cfg: dict, video: Path, edit_dir: Path, topic: str) -> None:
 
     out = _write_edl(edit_dir, video, total, segs, topic,
                      {"mode": "pick", "target": round(target, 3), "kept": round(kept, 3),
-                      "dropped": round(dropped, 3), "shots": len(sh), "dead": round(dead, 3)})
+                      "dropped": round(dropped, 3), "shots": len(sh), "dead": round(dead, 3)},
+                     keep)
     print(f"→ {out}")
 
+
+
+# ---------- 音频路：模型用不了时，只凭「哪里有人在说话」剪 ----------
+#
+# 这条路读不懂内容（判断不了哪句是废话、哪句是重点），只知道「这几秒有没有人声」。
+# 它的价值不是「剪得好」，是「模型没了还能出一条能看的片子」，所以判据只用 ffmpeg：
+# 响度低于 -35dB 且持续 0.9s 以上算没声音（quiet_spans），补集就是有人声的段。
+AUDIO_GAP = 0.45           # 句间换气小于这个不算断点，连起来
+AUDIO_CUT = 2.0            # 短于这个的「静音」不剪：一句话中间的停顿剪掉，画面会一跳一跳
+AUDIO_MIN = 0.7            # 短于这个的「有声」并到邻段：多半是咳一声、碰桌子
+AUDIO_PAD = (0.08, 0.12)   # 有人声的段往两边各放一点，字头字尾才不会被切掉
+
+
+def _has_audio(cfg: dict, video: Path) -> bool:
+    r = subprocess.run([cfg["ffprobe"], "-v", "error", "-select_streams", "a",
+                        "-show_entries", "stream=index", "-of", "csv=p=0", str(video)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return bool((r.stdout or "").strip())
+
+
+def _union(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """合并重叠或挨得很近的区间（用户点名要留的窗口会插进人声段里）。"""
+    out: list[list[float]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + 1e-3:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(round(a, 3), round(b, 3)) for a, b in out]
+
+
+def speech_from_quiet(quiet: list[tuple[float, float]],
+                      total: float) -> list[tuple[float, float]]:
+    """静音区间 → 有人声的区间。纯函数，判据只有「哪几段静得够久」。
+
+    只剪「长得像空档」的静音（≥ AUDIO_CUT）。实测 115.6s 桌面素材按 0.9s 判静音，
+    一句话中间每个停顿都成了一段独立区间，22.6s 人声被切成 13 段、每段一两秒——
+    成片会像幻灯片。剪空档的目的是去掉「没人说话也没人动」的大段沉默，
+    不是把一句话切成词。
+    """
+    holes = [(a, b) for a, b in quiet if b - a >= AUDIO_CUT]
+    merged: list[list[float]] = []
+    for a, b in transcribe.subtract([(0.0, total)], holes):
+        if merged and a - merged[-1][1] <= AUDIO_GAP:
+            merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    out: list[tuple[float, float]] = []
+    for a, b in merged:
+        a, b = max(0.0, a - AUDIO_PAD[0]), min(total, b + AUDIO_PAD[1])
+        if b - a >= AUDIO_MIN:
+            out.append((round(a, 3), round(b, 3)))
+    return out
+
+
+def speech_spans(cfg: dict, video: Path, total: float) -> list[tuple[float, float]]:
+    """有人声的区间：整条减掉静音，再把换气的小空档接上。"""
+    return speech_from_quiet(quiet_spans(cfg, video, total), total)
+
+
+def write_audio_plan(cfg: dict, video: Path, edit_dir: Path, topic: str,
+                     head: float = 0.0, tail: float = 0.0, why: str = "") -> None:
+    """模型用不了时的 EDL：只留有人声的段，剪掉静音和没人的空档。
+
+    跟静音路（write_mute_plan）的区别：那条是「用户不要原声」，剪的依据是画面；
+    这条是「没人帮我判断内容」，剪的依据只能是声音本身——原声照留。
+    """
+    total = _duration(cfg, video)
+    if total <= 0:
+        raise SystemExit(f"素材时长读出来是 {total}，没法安排画面")
+    # 没传原因就不猜：管线在前面已经打过一行「模型：不可用（…）」，这里只要把
+    # 「为什么剪不了」说清楚就够了
+    reason = f"——{why}" if why else ""
+    if not _has_audio(cfg, video):
+        # 没有声音就没有判据：既读不懂画面（模型不可用），也认不出人声。这不是能保底的情况。
+        raise SystemExit(
+            f"这条素材没有音轨（{video.name}），模型也用不了{reason}："
+            "没有画面理解、也没有人声可认，没有任何依据决定剪哪里。"
+            "要么把模型配好再跑，要么换一条有声音的素材，要么直接勾「整条保留」出片")
+
+    keep = keep_windows(total, head, tail)
+    speech = speech_spans(cfg, video, total)
+    voice = sum(b - a for a, b in speech)
+    if voice < 1.0:
+        raise SystemExit(
+            f"整条 {total:.0f}s 里听不到人声（只有静音或底噪），模型也用不了{reason}："
+            "剪不了。换一条有人说话的素材，或把模型配好再跑")
+
+    segs = [{"start": round(a, 3), "end": round(b, 3)}
+            for a, b in _union(speech + keep)]
+    kept = round(sum(s["end"] - s["start"] for s in segs), 3)
+    dropped = round(max(0.0, total - kept), 3)
+
+    print(f"不转写：按人声剪（原片 {total:.1f}s → 成片 {kept:.1f}s）")
+    print(f"  剪掉 {dropped:.1f}s 没人说话的空档（{AUDIO_CUT:g}s 以上的静音才算空档，"
+          "句子中间的停顿不剪）")
+    print("  保留段：" + ", ".join(f"{s['start']:.1f}-{s['end']:.1f}" for s in segs))
+    out = _write_edl(edit_dir, video, total, segs, topic,
+                     {"mode": "audio", "kept": kept, "total": round(total, 3), "why": why},
+                     keep, model="silence")
+    print(f"→ {out}")
+    degrade.note("plan.audio_only",
+                 f"{why or '模型不可用'}，这次改成按原片人声剪：只留有人说话的段，"
+                 "剪掉静音和没人的空档。这条路上没有分镜能力（只认声音、不认画面），"
+                 "一段人声就是一段画面，所以长段会被体检标「节奏」；"
+                 "这一版也不转写，没有字幕。想剪得准一点，把模型配好再跑一遍")
 
 
 def main() -> None:
@@ -435,6 +637,12 @@ def main() -> None:
                     help="强制整条保留（不转写、不挑剪）")
     ap.add_argument("--mute", action="store_true",
                     help="静音路：不转写。短片整条保留，长片按镜头挑剪")
+    ap.add_argument("--audio", action="store_true",
+                    help="音频路：模型用不了时按人声位置剪（只留有人说话的段）")
+    ap.add_argument("--keep-head", type=float, default=0.0,
+                    help="开头这些秒不许剪（用户在主题里写了「保留前面10秒」）")
+    ap.add_argument("--keep-tail", type=float, default=0.0,
+                    help="结尾这些秒不许剪（「保留最后5秒」）")
     args = ap.parse_args()
 
     cfg = config.load()
@@ -446,12 +654,17 @@ def main() -> None:
         if total <= 0:
             raise SystemExit(f"素材时长读出来是 {total}，没法整条保留")
         out = _write_edl(edit_dir, video, total, [{"start": 0.0, "end": round(total, 3)}],
-                         topic, {"mode": "keep", "kept": round(total, 3)})
+                         topic, {"mode": "keep", "kept": round(total, 3)},
+                         keep_windows(total, args.keep_head, args.keep_tail))
         print(f"不转写：整条 {total:.1f}s 全部保留（手动指定）")
         print(f"→ {out}")
         return
     if args.mute:
-        write_mute_plan(cfg, video, edit_dir, topic)
+        write_mute_plan(cfg, video, edit_dir, topic, args.keep_head, args.keep_tail)
+        return
+    if args.audio:
+        write_audio_plan(cfg, video, edit_dir, topic,
+                         args.keep_head, args.keep_tail)
         return
     tpath = edit_dir / "transcripts" / f"{video.stem}.json"
     if not tpath.exists():
@@ -466,9 +679,11 @@ def main() -> None:
     if topic:
         print(f"主题：{topic}")
 
-    delete_ids, note = ask(cfg, phrases, mode=args.llm_mode, gaps=gaps, topic=topic or None)
-
-    if topic:
+    def model_cuts() -> tuple[list[int], str]:
+        """问模型该删哪几句。带主题时再跑一趟无主题，取交集当上界。"""
+        ids, how = ask(cfg, phrases, mode=args.llm_mode, gaps=gaps, topic=topic or None)
+        if not topic:
+            return ids, how
         # 主题只许「少删」，不许「多删」。
         # 实测：同一份文稿，加了主题后 9B 把两句正文一起删了（其中一句是
         # 主题正相关的「拖延的坏处」），而无主题时那两句是保留的。
@@ -477,20 +692,36 @@ def main() -> None:
         #   · 主题想多删 → 无主题那趟不同意，交集挡住（主题不能扩权）
         base_ids, base_note = ask(cfg, phrases, mode=args.llm_mode, gaps=gaps, topic=None)
         base = set(base_ids)
-        dropped = [i for i in delete_ids if i not in base]
-        delete_ids = sorted(set(delete_ids) & base)
-        if dropped:
-            print(f"  [guard] 主题让模型多删了 {len(dropped)} 句，已按无主题结果挡回："
-                  + "、".join(f"「{phrases[i]['text'][:14]}」" for i in dropped[:4]))
+        extra = [i for i in ids if i not in base]
+        ids = sorted(set(ids) & base)
+        if extra:
+            print(f"  [guard] 主题让模型多删了 {len(extra)} 句，已按无主题结果挡回："
+                  + "、".join(f"「{phrases[i]['text'][:14]}」" for i in extra[:4]))
             degrade.note("plan.topic_guard",
-                         f"带主题时模型多删了 {len(dropped)} 句，已按无主题结果挡回，"
+                         f"带主题时模型多删了 {len(extra)} 句，已按无主题结果挡回，"
                          "这几句留在了片子里")
-        if not note and base_note:
-            note = base_note
+        return ids, (how or base_note)
+
+    try:
+        delete_ids, note = model_cuts()
+    except (SystemExit, Exception) as e:  # noqa: BLE001 - 模型不可用不该带走整条作业
+        # 模型跑到一半才挂（超时、服务重启、模型名写错）：文稿已经转写完，
+        # 这时按音频剪还能出一条片子，比整条作废有用。
+        print(f"  [warn] 模型这次用不了（{type(e).__name__}）：{e}", flush=True)
+        write_audio_plan(cfg, video, edit_dir, topic, args.keep_head, args.keep_tail,
+                         why=f"模型调用失败（{type(e).__name__}）")
+        return
 
     delete_ids = rescue_duplicates(phrases, delete_ids)
     delete_ids = rescue_retakes(phrases, delete_ids)
     removed = to_ranges(phrases, delete_ids)
+    keep = keep_windows(duration, args.keep_head, args.keep_tail)
+    if keep:
+        before = sum(r["end"] - r["start"] for r in removed)
+        removed = protect(removed, keep)
+        saved = before - sum(r["end"] - r["start"] for r in removed)
+        print("  说法里读出：" + "、".join(f"保留 {a:.1f}-{b:.1f}s" for a, b in keep)
+              + (f"（这段本来要删 {saved:.1f}s，已留下）" if saved > 0.05 else "（这段本来就没要删）"))
 
     segments = drop_silent(complement(duration, removed), phrases)
     # 挖洞会切出「纯黑洞残段」（一个字都没有），再过一遍 drop_silent 清掉，
@@ -538,6 +769,9 @@ def main() -> None:
         "llm": {"mode": args.llm_mode or cfg["llm"]["mode"],
                 "model": config.llm_conf(cfg, args.llm_mode)["model"]},
     }
+    if keep:
+        # 下游「旁白说完收画面」要看它：刚保住的头 10 秒不能被当成多余尾巴裁掉
+        edl["keep"] = [{"start": round(a, 3), "end": round(b, 3)} for a, b in keep]
     out = edit_dir / "edl.json"
     out.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"→ {out}")

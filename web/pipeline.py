@@ -28,13 +28,18 @@ HELPERS = SKILL_DIR / "helpers"
 if str(HELPERS) not in sys.path:
     sys.path.insert(0, str(HELPERS))
 
+import brief    # noqa: E402  主题框里的「保留前面10秒」拆成主题 + 剪法（P23）
 import canvas  # noqa: E402  画幅换算（比例 → 宽高、三种填充）
 import config  # noqa: E402  复用同一份 ffmpeg 路径与参数
 import convert  # noqa: E402  格式转换（换壳 / 重编，P11）
 import keying   # noqa: E402  绿幕抠图（色键 + 合成，P11）
+import llm      # noqa: E402  模型可用性探测（P24：不可用就改按音频剪）
 import pick     # noqa: E402  长素材挑高光（P12）
+import project  # noqa: E402  时间线（配音说完收画面，P22）
 import segment  # noqa: E402  逐句合并成话题段（P12）
 import slices   # noqa: E402  候选区间修正与多条出片（P12，不叫 slice：那是内置名）
+import tts      # noqa: E402  配音可用性探测（P24：不可用就不配旁白）
+import version  # noqa: E402  这一版是哪天的代码（P28：旧机器/旧拷贝一眼可见）
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts", ".wmv"}
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma"}
@@ -98,6 +103,21 @@ def probe_json(cfg: dict, video: Path) -> dict:
     return json.loads(r.stdout)
 
 
+def probe_json_packets(cfg: dict, video: Path) -> dict:
+    """逐包数一遍（不解码），拿 `nb_read_packets` 判断文件是不是被截断。"""
+    r = subprocess.run([cfg["ffprobe"], "-v", "error", "-print_format", "json",
+                        "-select_streams", "v:0", "-count_packets",
+                        "-show_entries", "stream=avg_frame_rate,nb_read_packets",
+                        str(video)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        return {}
+    try:
+        return json.loads(r.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
 def _fraction(s: str) -> float:
     try:
         a, b = s.split("/")
@@ -139,8 +159,42 @@ def check_burned_subs(cfg: dict, video: Path) -> bool | None:
         import probe
         info = stream_info(cfg, video)
         return probe.has_burned_subtitles(cfg, video, info["duration"])
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
+
+
+def real_duration(cfg: dict, video: Path) -> float:
+    """这份文件**真的**有多长（按解出来的包算），不是文件头写的那个数。
+
+    文件头不可信：一个只拷了一半的 mp4（moov 在前）照样报 42.0s，
+    实际只有 1.3s 的画面。拼接时 ffmpeg 只拼得进能解出来的那 1.3 秒，
+    于是「两段一共 227.8s」变成成片 187.0s——日志上却还写着 227.8s。
+    用户看到的现像是「选了不剪片，最后只有第一段」，而没有任何一行说是文件坏了。
+
+    只读包不解码（`-c copy` 语义），1080p60 的 4 分钟片子约 1 秒。
+    """
+    data = probe_json_packets(cfg, video)
+    # 只问了两个字段（codec_type 不在其中），所以取第一个流而不是按类型挑
+    streams = data.get("streams") or []
+    if not streams:
+        return 0.0
+    vs = streams[0]
+    try:
+        frames = float(vs.get("nb_read_packets") or 0)
+        fps = _fraction(vs.get("avg_frame_rate") or "0/1") or 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    return round(frames / fps, 3) if frames and fps else 0.0
+
+
+def _tri(v) -> bool | None:
+    """三态开关：True 留、False 不留、None 跟随全局。字符串/0/1 一律不当真。"""
+    return v if isinstance(v, bool) else None
+
+
+def clip_key(p: str | os.PathLike) -> str:
+    """按路径认素材。大小写和斜杠在 Windows 上不敏感，不归一就会对不上。"""
+    return os.path.normcase(os.path.abspath(str(p)))
 
 
 @dataclass
@@ -154,6 +208,15 @@ class Job:
     voiceover: bool = True      # 素材没人声、或用户关掉原片声音时，自动配旁白
     cover: bool = True          # 出片后抽一帧做封面
     mute_source: bool = False   # 去掉原片声音（人声+环境音），只留旁白和配乐
+    # P27：不剪片，多段素材只拼接。用户可在主题框写「不用剪片直接成片」，
+    # 也可以勾页面上的开关；两个入口都在 brief/pipeline 这一层归一，不另写一条流水线。
+    no_cut: bool = False
+    # P27：只用本机离线能力。模型只连本地、配音用 Windows 本机语音、转写本来就在本机。
+    offline: bool = False
+    # P28：每条素材单独设「保留原声 / 保留原字幕 / 一句话备注」。
+    # [{path, keep_audio, keep_subs, note}]，两项开关是三态：True/False/None（None=跟全局走）。
+    # 空列表 = 全部跟全局，行为与 P27 及以前完全一致。
+    clips: list[dict] = field(default_factory=list)
     cover_title: str = ""       # 留空由模型按主题写
     script: str = ""            # 留空由模型按主题写稿
     # 只重渲：编辑器里点了「出成片」走的这条路。转写/删减/配音全部跳过，
@@ -177,6 +240,19 @@ class Job:
     slice_opts: dict = field(default_factory=dict)   # want/min_s/max_s（字幕/封面/比例走 Job 上的公共字段）
     candidates: list[dict] = field(default_factory=list)   # 挑出来的候选，前端展示
     chosen: list[int] = field(default_factory=list)        # 这一轮渲了哪几条（= 勾选态）
+
+    # P24：机器上到底有没有模型、有没有配音。走两条不同的路：
+    #   有模型 → 转写 + 模型判删（看得懂内容，剪得准）
+    #   没模型 → 按人声位置剪（只认「哪里有人在说话」，剪不了内容）
+    llm_ok: bool = True
+    llm_why: str = ""
+    tts_ok: bool = True
+    tts_why: str = ""
+    # 配音走哪条路：edge-tts（联网）还是本机 SAPI 语音（断网兜底，音色差一截）
+    tts_backend: str = "edge"
+    audio_only: bool = False    # 没模型、但有音轨：这一轮按音频剪
+    silent_only: bool = False   # 素材没有音轨：转写必然失败，改成按镜头挑
+    src_audio: bool = False     # 这次素材里有没有音轨（不剪片时要据此说清旁白会不会叠人声）
 
     status: str = "queued"          # queued | running | done | failed | cancelled
     steps: list[dict] = field(default_factory=list)
@@ -301,6 +377,19 @@ class Job:
         if self._cancelled:
             raise Cancelled()
 
+    def _env(self) -> dict[str, str]:
+        """helper 子进程的环境。
+
+        离线开关在这里落地：每个 helper 都 `config.load()` 一次，环境变量是唯一
+        不用给每个命令行加参数就能传过去的通道（plan/tts/cover/probe 都会读到）。
+        `LOCAL_CUT_TTS=local` 把配音一起钉住——「离线」不能只关模型却还去连微软 TTS。
+        """
+        env = child_env()
+        if self.offline:
+            env["VU_OFFLINE"] = "1"
+            env["LOCAL_CUT_TTS"] = "local"
+        return env
+
     # ---------- 子进程 ----------
     def run_cmd(self, cmd: list[str], key: str | None = None,
                 total: float | None = None, quiet: bool = False) -> int:
@@ -311,7 +400,7 @@ class Job:
         self._proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
-            env=child_env(),
+            env=self._env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         assert self._proc.stdout is not None
         for raw in self._proc.stdout:
@@ -386,10 +475,25 @@ class Job:
             steps.append({"key": "audit", "label": "成片体检", "status": "pending", "pct": None})
             self.steps = steps
             return
+        if self.no_cut:
+            # 不剪片：只有拼接 + 保留 + 配音，没有转写和删减——这两步本来就不该跑，
+            # 列出来会让人以为还要等模型判哪句该删。
+            steps = [{"key": "prepare", "label": "检查素材", "status": "pending", "pct": 0}]
+            if len(self.videos) > 1:
+                steps.append({"key": "merge", "label": "统一画幅并拼接", "status": "pending", "pct": 0})
+            steps.append({"key": "keep", "label": "不剪片：整条保留", "status": "pending", "pct": None})
+            if self.voiceover:
+                steps.append({"key": "voice", "label": "生成旁白", "status": "pending", "pct": None})
+            steps.append({"key": "render", "label": "渲染成片", "status": "pending", "pct": 0})
+            if self.cover:
+                steps.append({"key": "cover", "label": "做封面并贴到片头", "status": "pending", "pct": None})
+            steps.append({"key": "audit", "label": "成片体检", "status": "pending", "pct": None})
+            self.steps = steps
+            return
         steps = [{"key": "prepare", "label": "检查素材", "status": "pending", "pct": 0}]
         if len(self.videos) > 1:
             steps.append({"key": "merge", "label": "统一画幅并拼接", "status": "pending", "pct": 0})
-        if self.mute_source:
+        if self._mute_all():
             # 关掉原片声音 = 不要这段原声，不是不要剪辑。转写只服务于「按人声剪」，
             # 而按人声剪会把环境声当画外音挖掉（实测 6.8s 素材剪掉 52%），所以这条路不转写；
             # 短片整条留、长片按镜头挑，由 plan.py --mute 决定（它要先探时长）。
@@ -437,6 +541,13 @@ class Job:
         info["segs"] = len(edl.get("segments") or [])
         return info
 
+    def _voice_line(self) -> str:
+        """配音这一行怎么写。走本机语音时要把「为什么换」说出来，
+        别让人以为还是 edge 那个音色——换过之后声音差一截，得先有个交代。
+        """
+        name = {"local": "本机语音", "edge": "edge-tts"}.get(self.tts_backend, "配音")
+        return name + "可用" + (f"（{self.tts_why}）" if self.tts_why else "")
+
     def _should_voice(self) -> tuple[bool, str]:
         """要不要跑 tts.py，顺带一句说给日志听的理由。
 
@@ -447,13 +558,32 @@ class Job:
         """
         if not self.voiceover:
             return False, ""
+        # P24：配音服务用不了就别跑——tts 会在合成那一步抛，前面的剪和写全白做。
+        # 用户自己粘了稿也一样：念不出来就是念不出来。
+        if not self.tts_ok:
+            return False, f"配音服务用不了（{self.tts_why}），这条不配旁白：画面照常剪"
+        if not self.llm_ok and not self.script.strip():
+            # 没模型写不了稿；写成空稿等于把原声去掉又没人说话
+            return False, f"模型不可用（{self.llm_why}），写不了旁白：这条不配音"
+        if self.no_cut:
+            # 不剪片这条路不转写，稿子只能按主题写。主题是空的就不写：
+            # tts 会在「需要旁白但没主题」那一步抛，整条已经拼好的片子白跑。
+            if not self._topic_for_ai() and not self.script.strip():
+                return False, ("不剪片：主题是空的，写不了旁白，这条只拼接画面。"
+                               "写一句主题（或把稿子填进文案框）就会配")
+            if self._mute_all():
+                return True, "不剪片 + 关掉原片声音：按主题写一段旁白，整条画面原样保留。"
+            if self.src_audio:
+                return True, ("不剪片：不转写，按主题写一段旁白；原片声音还在，"
+                              "旁白会和人声叠在一起（只想留旁白就取消勾选「保留原片声音」）。")
+            return True, "不剪片：素材没有声音，按主题写一段旁白配上去。"
         words = self._word_count()
         if words == 0:
             # 静音这条路不转写，词数必然为 0：把理由说出来，别让它看起来像「素材没人声」
-            if self.mute_source:
+            if self._mute_all():
                 return True, "关掉了原片声音，这一版不转写：按主题和画面写一段旁白。"
             return True, ""
-        if self.mute_source:
+        if self._mute_all():
             return True, f"素材里有 {words} 个词的人声，已关掉原片声音，改按主题写旁白。"
         return False, "素材里有人声，跳过自动配音。"
 
@@ -471,6 +601,12 @@ class Job:
                          f"关掉了原片声音，这一版不转写：按镜头挑出 {segs} 段共 {kept:.1f}s"
                          f"（原片 {total:.1f}s），挑掉的是画面不动、也没环境声的空镜；"
                          "想改哪一段，出片后在编辑器里调")
+        elif self.no_cut:
+            # 「这条不长」是静音路短片分支的说法；不剪片可能是很长的素材，
+            # 不能借那句，否则日志在骗人。
+            self.degrade("audio.no_cut_keep",
+                         "不剪片 + 关掉了原片声音：整条画面保留，声音由旁白来；"
+                         "要剪哪里，出片后在编辑器里剪")
         else:
             self.degrade("audio.keep_all",
                          "关掉了原片声音：这条不长，不转写也不切，整条画面都留着，"
@@ -485,18 +621,217 @@ class Job:
             self.degrade("audio.silent",
                          "去掉了原片声音，又没有旁白和配乐，这条成片是静音的")
 
+    def _fit_picture_to_voice(self) -> None:
+        """旁白说完就收画面。
+
+        手写稿常常比画面短：这次 136 字念下来 23.4s，画面 40.8s，最后 16.4s 一句声音
+        都没有、画面也不动，看着像卡住。配音是主线、画面是配的，所以让画面跟着声音收，
+        比把语速压到 -12% 硬拖 16 秒好听。
+
+        三种不裁的情况：
+        - **有配乐**：留白是有声音的，不是死寂；剪短反而丢了画面；
+        - **不剪片**（P27）：用户点名整条保留，砍尾巴就违背了这条路的定义；
+        - **时间线被编辑过**（有 project.json）：那是人剪的，见 `project.fit_edl`。
+        """
+        assert self.edit_dir
+        if self.music:
+            return
+        try:
+            vo = json.loads((self.edit_dir / "voiceover.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        voice = float(vo.get("duration") or 0.0)
+        total = self._edl_duration()
+        if voice <= 0 or total <= 0:
+            return
+        if self.no_cut:
+            # 用户点名「不剪片」：旁白比画面短也不许砍画面，这是这条路的定义。
+            self.log(f"不剪片：画面 {total:.1f}s 原样留着，旁白 {voice:.1f}s"
+                     + (f"；最后 {total - voice:.1f}s 只有画面" if total > voice else ""))
+            return
+        # 只补半秒呼吸：最后一句说完立刻黑场会显得被切了
+        want = round(voice + 0.6, 3)
+        # 缺口不到 2 秒不值得动时间线——那是正常的收尾留白
+        if want >= total - 2.0:
+            return
+        got = project.fit_edl(self.edit_dir, want)
+        if not got:
+            self.log(f"旁白 {voice:.1f}s，画面 {total:.1f}s；这条时间线动过（或你说了要保留某几秒），"
+                     "不自动收短")
+            return
+        self.log(f"旁白 {voice:.1f}s 说完，画面从 {got['was']:.1f}s 收到 {got['now']:.1f}s"
+                 f"（砍掉 {got['cut']:.1f}s 没人声的尾巴）")
+        self.degrade("voice.fit_picture",
+                     f"旁白只有 {voice:.1f}s，画面按它收到 {got['now']:.1f}s："
+                     f"原画面前 {got['was']:.1f}s 里后 {got['cut']:.1f}s 没人声。"
+                     "想保留整段画面，就在文案里多写几句")
+
+    def _topic_for_ai(self) -> str:
+        """给模型和文件名用的主题。
+
+        主题框里可能还写着剪法和要求（「LOCAL CUT 演示 保留前面10秒 旁白要符合主题」），
+        整句喂给模型，稿子会去写「保留」「十秒」这件事；整句当文件名，下载下来是
+        「LOCAL CUT 演示 保留前面10秒 旁白要…」这种被硬切一半的一串。
+        剥掉之后的才给 plan/tts/封面/作业目录名/下载名。
+        """
+        return brief.parse(self.topic).topic.strip()
+
+    # ---------- 逐条素材的设置（P28） ----------
+    def _clip_opts(self) -> list[dict]:
+        """把 `self.clips` 对齐到 `self.videos` 的顺序。
+
+        认路径不认顺序：前端可以删、可以上下移，按数组下标对会把 B 段的设置
+        套到 A 段上——声音和字幕都是「听得出来」的东西，套错了很难查。
+        """
+        raw = {}
+        for c in self.clips or []:
+            if isinstance(c, dict) and c.get("path"):
+                raw[clip_key(c["path"])] = c
+        out = []
+        for v in self.videos:
+            c = raw.get(clip_key(v)) or {}
+            out.append({
+                "path": v,
+                "name": Path(v).name,
+                "keep_audio": _tri(c.get("keep_audio")),
+                "keep_subs": _tri(c.get("keep_subs")),
+                "note": str(c.get("note") or "").strip(),
+            })
+        return out
+
+    def _audio_keeps(self) -> list[bool]:
+        """这一段到底留不留原声。没单独设过就跟全局「保留原片声音」走。"""
+        return [o["keep_audio"] if o["keep_audio"] is not None else (not self.mute_source)
+                for o in self._clip_opts()]
+
+    def _audio_mixed(self) -> bool:
+        """有的段要原声、有的段不要。这种单子不能整条 `--mute-source`。"""
+        keeps = self._audio_keeps()
+        return bool(keeps) and any(keeps) and not all(keeps)
+
+    def _clip_notes(self) -> str:
+        """备注拼成一句交给写稿：第几段 + 文件名 + 用户写的话。
+
+        只进写稿，不进标题：备注是「这段要讲什么」，不是封面文案。
+        """
+        parts = [f"第{i+1}段（{o['name']}）：{o['note']}"
+                 for i, o in enumerate(self._clip_opts()) if o["note"]]
+        return "；".join(parts)
+
+    def _mute_all(self) -> bool:
+        """整条素材都不留原声。跟 `mute_source` 的区别是它认「逐条设置」。
+
+        一条素材都没登记（工具任务、单元测试里手搭的 Job）时退回看总开关：
+        逐条设置是附加信息，不能因为「没填」就把用户勾的「去掉原片声音」丢了。
+        """
+        keeps = self._audio_keeps()
+        if not keeps:
+            return self.mute_source
+        return not any(keeps)
+
+    def _clip_marks(self) -> list[dict]:
+        """每段在成片时间线上的区间（「不盖字幕」按它避让）。
+
+        多段拼接时用拼接时算好的那份；单条素材就是 0–总长一整段。
+        重渲返回空：那时时间线是用户手改过的，逐段区间对不上，
+        硬套会把字幕避让挪到错的地方。
+        """
+        if self.rerender:
+            return []
+        spans = getattr(self, "_clip_spans", None)
+        if spans:
+            return spans
+        opts = self._clip_opts()
+        if not opts or not self.edit_dir:
+            return []
+        total = 0.0
+        try:
+            edl = json.loads((self.edit_dir / "edl.json").read_text(encoding="utf-8"))
+            total = float(edl.get("duration") or 0)
+        except (OSError, json.JSONDecodeError, ValueError):
+            return []
+        if total <= 0:
+            return []
+        return [{"name": opts[0]["name"], "start": 0.0, "end": round(total, 3),
+                 "keep_audio": opts[0]["keep_audio"], "keep_subs": opts[0]["keep_subs"],
+                 "note": opts[0]["note"]}]
+
+    def _write_clip_marks(self, cfg: dict) -> None:
+        """把逐段设置钉进 edl.json：render 不读 Job，只读 edl。"""
+        assert self.edit_dir
+        marks = self._clip_marks()
+        if not marks:
+            return
+        p = self.edit_dir / "edl.json"
+        try:
+            edl = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        edl["clips"] = marks
+        try:
+            p.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError as e:
+            self.log(f"  [注意] 逐段设置没能写进剪辑清单（{type(e).__name__}）："
+                     "成片照出，只是字幕不会按段避让")
+            return
+        off = [m for m in marks if m.get("keep_subs") is False]
+        if off:
+            self.log("不盖字幕的段：" + "、".join(
+                f"第{i+1}段 {m['name']}（{m['start']:.1f}–{m['end']:.1f}s）"
+                for i, m in enumerate(marks) if m.get("keep_subs") is False)
+                + " → 这些时间段原片自带字幕，我们的字幕避开")
+
     def _analyse_and_voice(self, source: Path) -> None:
         """转写 → 删减 → 配音。只有新建工程走这三步；「出成片」重渲时全部跳过。"""
-        if self.mute_source:
+        b = brief.parse(self.topic)
+        topic = b.topic.strip()
+        if b.said:
+            self.log("主题里读出剪法：" + "、".join(b.said) + " → "
+                     + (f"开头 {b.head:g}s" if b.head else "")
+                     + ("、" if b.head and b.tail else "")
+                     + (f"结尾 {b.tail:g}s" if b.tail else "")
+                     + " 不剪（其余照常挑）；主题按「" + (topic or "没写") + "」走")
+        if b.wants:
+            self.log("主题里读出要求：" + "；".join(
+                f"{brief.KIND_CN[k]}「{t}」" for k, t in b.wants)
+                + " → 交给写稿/封面照做，不进标题和文件名")
+        if b.no_cut:
+            self.log("主题里读出：不剪片，整条直接出片（多段素材只拼接、不删减）")
+        keep_args: list[str] = []
+        if b.head > 0:
+            keep_args += ["--keep-head", f"{b.head:g}"]
+        if b.tail > 0:
+            keep_args += ["--keep-tail", f"{b.tail:g}"]
+
+        if self.no_cut:
+            # 不剪片：整条保留，不转写也不挑剪——就是用户说的「直接拼接成一个视频」。
+            # 头尾秒数在这条路上没有意义（没有「剪」这回事），说出来别让人以为被忽略。
+            if b.head or b.tail:
+                self.log("不剪片优先：头尾秒数不用了，整条画面都留着")
+            self.mark("keep", "running")
+            plan_args = [str(source), "--edit-dir", str(self.edit_dir), "--keep-all"]
+            if topic:
+                plan_args += ["--topic", topic]
+            self.run_helper("plan.py", plan_args, "keep")
+            self.mark("keep", "done", 100)
+        elif self._mute_all() or self.silent_only:
             # 静音：不转写。短片整条保留，长片按镜头挑（见 plan.write_mute_plan）——
             # ASR 在这条路上只剩副作用：它标出的「有声无字」会被 plan 当画外音黑洞挖掉。
+            # silent_only 是同一条路：素材本来就没有音轨，转写必然失败，只剩画面可看。
             self.mark("keep", "running")
             self.run_helper("plan.py", [str(source), "--edit-dir", str(self.edit_dir),
-                                        "--topic", self.topic.strip(), "--mute"], "keep")
+                                        "--topic", topic, "--mute", *keep_args], "keep")
             info = self._mute_info()
-            self.set_label("keep", "按镜头挑剪（不转写）" if info.get("mode") == "pick"
-                           else "整条保留（不转写）")
+            self.set_label("keep", ("按镜头挑剪" if info.get("mode") == "pick"
+                                    else "整条保留")
+                           + ("（没有音轨）" if self.silent_only else "（不转写）"))
             self.mark("keep", "done", 100)
+        elif self.audio_only:
+            # 模型用不了：读不懂内容，只能认「哪几秒有人在说话」，按它剪
+            self.mark("plan", "running")
+            self.run_helper("plan.py", [str(source), "--edit-dir", str(self.edit_dir),
+                                        "--topic", topic, "--audio", *keep_args], "plan")
+            self.mark("plan", "done", 100)
         else:
             self.mark("transcribe", "running")
             self.run_helper("transcribe.py", [str(source), "--edit-dir", str(self.edit_dir)],
@@ -505,11 +840,11 @@ class Job:
 
             self.mark("plan", "running")
             plan_args = [str(source), "--edit-dir", str(self.edit_dir)]
-            if self.topic.strip():
-                plan_args += ["--topic", self.topic.strip()]
+            if topic:
+                plan_args += ["--topic", topic]
             # 素材本身碎（重说+画外音占多数）时安全阀会误伤，Web 端一次性放宽到 0.85，
             # 由「实际剪掉比例」那条告警负责提示用户片子会很短。
-            plan_args += ["--max-cut-ratio", "0.85"]
+            plan_args += ["--max-cut-ratio", "0.85", *keep_args]
             self.run_helper("plan.py", plan_args, "plan")
             self.mark("plan", "done", 100)
 
@@ -519,22 +854,46 @@ class Job:
                 self.mark("voice", "skipped")
                 if why:
                     self.log(why)
+                if not self.tts_ok or (not self.llm_ok and not self.script.strip()):
+                    # 「素材里本来有人声」是正常判断，不用报降级；能力缺失才要报
+                    self.degrade("voice.unavailable", why)
             else:
                 if why:
                     self.log(why)
                 self.mark("voice", "running")
                 args = ["--edit-dir", str(self.edit_dir),
                         "--duration", f"{self._edl_duration():.3f}",
-                        "--topic", self.topic.strip(),
+                        "--topic", topic,
                         # 让 tts 抽帧看画面：不给这个，稿子只能照主题编
                         "--source", str(source)]
+                voice_want = b.want("voice")
+                # P28：逐条备注也交给写稿——「第2段讲产品演示」这种话只有在写稿时有用。
+                # 放进 want 而不是另开一个参数：写稿只有一条「要求」通道，多开一条要两处维护。
+                notes = self._clip_notes()
+                if notes:
+                    voice_want = "；".join(x for x in (voice_want, notes) if x)
+                    self.log(f"逐条备注交给写稿：{notes}")
+                if voice_want:
+                    args += ["--want", voice_want]
                 if self.script.strip():
                     args += ["--text", self.script.strip()]
                 self.run_helper("tts.py", args, "voice")
                 self.mark("voice", "done", 100)
+                # 配音出来后才知道真实时长：稿子比画面短、又没有配乐，就把画面收到声音结束
+                self._fit_picture_to_voice()
+                if self.no_cut and not self._mute_all() and self.src_audio:
+                    # 不剪片 + 保留原声 + 配旁白：两条人声会同时在。用户在页面上能听出来，
+                    # 但日志里先说一句，免得以为是配错了。
+                    self.degrade("voice.over_source",
+                                 "不剪片：原片声音保留着，旁白会和人声叠在一起；"
+                                 "只想留旁白就取消勾选「保留原片声音」再跑一遍")
 
-        if self.mute_source:
+        if self._mute_all():
             self._note_muted()
+        if self.silent_only:
+            self.degrade("source.no_audio_plan",
+                         "这条素材没有音轨：不转写，按镜头挑着剪，画面照常出片"
+                         "（转写在没音轨的素材上跑不通）")
 
     def _rerender_source(self) -> Path:
         """重渲的素材从 edl.json 里取。取不到就直说，别让 render 报一句看不懂的错。"""
@@ -624,11 +983,30 @@ class Job:
         if failed:
             self.log(f"有 {len(failed)} 个没转成：" + "、".join(failed))
 
+    def _apply_brief(self) -> None:
+        """把主题框里读出来的「不剪片」并进作业设置。
+
+        必须在排进度条之前跑：否则页面会列出「语音转写 / AI 判断删减」，
+        而这条路上它们根本不会跑。
+        """
+        if brief.parse(self.topic).no_cut and not self.no_cut:
+            self.no_cut = True
+            self.log("主题里读出「不剪片」：这条只拼接、不删减，整条画面保留")
+
     def _run(self) -> None:
         self.status = "running"
+        # 先报版本：两台电脑跑同一个技能时，日志一对比就知道哪台上的代码旧了
+        self.log(f"代码版本 {version.line()}")
+        self._apply_brief()
         self._plan_steps()
         try:
             cfg = config.load()
+            if self.offline:
+                # 与子进程的 VU_OFFLINE 同一个意思：这一轮绝不走线上。
+                # 只改内存里这份，不写回 config.json——离线是这一单的选择，不是全局设置。
+                cfg["llm"]["mode"] = "local"
+                cfg["llm"]["fallback_to_online"] = False
+                self.log("离线模式：模型只连本地服务，配音用本机语音，转写用本机模型（不联网）")
             config.require_binaries(cfg)
             if self.tool:
                 self._run_tool(cfg)
@@ -652,6 +1030,8 @@ class Job:
                 self._analyse_and_voice(source)
                 # plan 会重写 edl.json，画幅必须在这之后落盘
                 self._write_canvas(cfg)
+                # P28：每段在时间线上的位置 + 「不盖字幕」的区间，也写在 plan 之后
+                self._write_clip_marks(cfg)
 
             self.mark("render", "running")
             # 取在 render 之前：cover.py 会整段重写 final.mp4，取在它后面等于自己 stat 自己
@@ -661,8 +1041,12 @@ class Job:
                 render_args += ["--music", self.music]
             if not self.burn_subs:
                 render_args += ["--no-subs"]
-            if self.mute_source:
+            # 整条都不留原声才走 `--mute-source`。有一段要留原声时不能整条静音——
+            # 那一段的原声已经在拼接时按段保下来了（见 _merge_if_needed）。
+            if self._mute_all():
                 render_args += ["--mute-source"]
+            elif self._audio_mixed():
+                self.log("原声按段来：留的那几段照留，其余段在拼接时已换成静音")
             if self.sub_font.strip():
                 render_args += ["--font", self.sub_font.strip()]
             self.run_helper("render.py", render_args, "render")
@@ -726,7 +1110,7 @@ class Job:
 
         self.mark("pick", "running")
         raw, notes = pick.ask(cfg, segs, tr["phrases"], want=want,
-                              min_s=min_s, max_s=max_s, topic=self.topic)
+                              min_s=min_s, max_s=max_s, topic=self._topic_for_ai())
         self.mark("pick", "done", 100)
         for n in notes:
             self.log(f"  模型说明：{n}")
@@ -932,8 +1316,20 @@ class Job:
         if not final.exists():
             self.mark("cover", "skipped")
             return
+        if not self.llm_ok and not self.cover_title.strip():
+            # 封面标题是模型起的。没有模型就别跑：cover.py 会抛在起标题那一步，
+            # 日志上写「封面生成失败」会让人以为片子出了问题，其实只是没标题可用。
+            self.mark("cover", "skipped")
+            self.log(f"封面跳过：模型不可用（{self.llm_why}），起不了标题")
+            self.degrade("cover.no_llm",
+                         "这次没做封面：模型不可用，起不了封面标题。"
+                         "想封面，就在「封面标题」里自己填一个，或把模型配好再跑")
+            return
         self.mark("cover", "running")
-        args = [str(final), "--edit-dir", str(self.edit_dir), "--topic", self.topic.strip()]
+        args = [str(final), "--edit-dir", str(self.edit_dir), "--topic", self._topic_for_ai()]
+        want = brief.parse(self.topic).want("title")
+        if want:
+            args += ["--want", want]
         # 抽帧优先用没烧字幕的画面：成片底部的字幕会被封面的标题压住，糊成一团
         plain = self.edit_dir / ".work" / "joined.mp4"
         if plain.exists():
@@ -998,6 +1394,64 @@ class Job:
                          "体检有 " + f"{len(warn)} 项要留意："
                          + "；".join(c["label"] for c in warn))
 
+    def _probe_services(self, cfg: dict, has_audio: bool) -> None:
+        """先探模型和配音，再决定这一轮走哪条路。
+
+        为什么要提前探：模型不可用时，plan 会等到转写完（几十秒、长片几分钟）才抛，
+        整条作业作废——而这条片子其实还有另一条路：按人声剪。配音同理，tts 跑到
+        合成那一步才失败，前面剪的、写的、算的全白做。
+
+        探出「不能按文稿剪」时的三条去处：
+          · 没音轨、有模型 → 按镜头挑（画面还看得懂，转写这条路根本跑不通）；
+          · 有音轨、没模型 → 按人声剪（plan --audio），旁白看配音能不能用；
+          · 没音轨、也没模型 → 没有画面理解也没有人声可认，直接说清剪不了；
+          · 勾了「去掉原片声音」→ 走静音路（按镜头挑），那条路本来就不需要模型。
+        """
+        self.llm_ok, self.llm_why = llm.ready(cfg)
+        if self.offline:
+            # 子进程带的是 LOCAL_CUT_TTS=local（见 _env），本进程也得按同一条路探：
+            # 否则日志写「edge-tts 可用」，实际念的却是本机音色，解释不了声音为什么变了。
+            ok, why = tts.local_ready()
+            self.tts_ok, self.tts_backend = ok, ("local" if ok else "")
+            self.tts_why = why
+        else:
+            self.tts_ok, self.tts_why, self.tts_backend = tts.ready()
+        self.log("模型：" + ("可用" if self.llm_ok else f"不可用（{self.llm_why}）")
+                 + "；配音：" + (self._voice_line() if self.tts_ok
+                                 else f"不可用（{self.tts_why}）"))
+
+        # 切片/重渲/工具任务不走这条判断（切片要模型挑高光，重渲根本不用模型）；
+        # 不剪片也不用：这条路不转写、不挑剪，模型只用来写稿和起标题，
+        # 没有模型也不该在这里就判「剪不了」。
+        if self.mode == "slice" or self.rerender or self.tool or self._mute_all() \
+                or self.no_cut:
+            return
+
+        if not has_audio:
+            if not self.llm_ok:
+                raise RuntimeError(
+                    f"这条素材没有音轨，模型也用不了（{self.llm_why}）："
+                    "没有画面理解、也没有人声可认，没有任何依据决定剪哪里。"
+                    "要么把模型配好再跑，要么换一条有声音的素材，要么勾「整条保留」出片")
+            # 没有音轨时转写必然失败（实测 transcribe.py 直接退出码 1），
+            # 而模型看得懂画面——走静音路按镜头挑，画面照样能剪。
+            self.silent_only = True
+            with self._lock:
+                self.steps = [s for s in self.steps if s["key"] not in ("transcribe", "plan")]
+                idx = next((i for i, s in enumerate(self.steps) if s["key"] == "render"),
+                           len(self.steps))
+                self.steps.insert(idx, {"key": "keep", "label": "按镜头挑剪（没有音轨）",
+                                        "status": "pending", "pct": None})
+            return
+
+        if self.llm_ok:
+            return
+
+        self.audio_only = True
+        with self._lock:
+            self.steps = [s for s in self.steps if s["key"] != "transcribe"]
+        self.set_label("plan", "按人声剪（模型不可用）")
+
     def _prepare(self, cfg: dict) -> None:
         self.mark("prepare", "running")
         vids = [Path(v) for v in self.videos]
@@ -1010,10 +1464,16 @@ class Job:
             self.log(f"{v.name}  {info['width']}x{info['height']} "
                      f"{info['fps']:.0f}fps {info['duration']:.1f}s "
                      f"音频={'有' if info['has_audio'] else '无'}")
+            if info["has_audio"]:
+                self.src_audio = True
             if not info["has_audio"]:
                 self.log("  [注意] 这条没有音轨，拼接时会补静音，转写也不会有内容")
                 self.degrade("source.no_audio",
                              f"{v.name} 没有音轨，拼接时补了静音，这一段不会有声音")
+        if len(vids) > 1:
+            # 只在拼接时才查：单条素材少了时长，体检的「时长」一项会对不上；
+            # 多条素材少一整段时，成片看起来「只有第一段」，却没有任何一行日志说为什么。
+            self._check_truncated(cfg, probed)
         if self.music:
             m = Path(self.music)
             if not m.exists():
@@ -1021,14 +1481,54 @@ class Job:
             mi = stream_info(cfg, m) if m.suffix.lower() in VIDEO_EXT else None
             self.log(f"配乐：{m.name}" + (f"（视频文件，取音轨）" if mi else ""))
 
+        self._probe_services(cfg, any(info["has_audio"] for _, info in probed))
+
         name = time.strftime("%m%d_%H%M%S")
-        slug = re.sub(r"[^\w\u4e00-\u9fff]+", "_", self.topic)[:24].strip("_") or vids[0].stem
+        # 主题剥完可能是空的（只写了「不用剪片直接成片」）：目录名退到素材名，
+        # 别把一句指令当目录名。
+        slug = re.sub(r"[^\w\u4e00-\u9fff]+", "_",
+                      self._topic_for_ai() or vids[0].stem)[:24].strip("_") or vids[0].stem
         self.edit_dir = Path(self.out_dir) / f"{name}_{slug}"
         self.edit_dir.mkdir(parents=True, exist_ok=True)
         self.log(f"作业目录：{self.edit_dir}")
         self._remember(probed)
         self._save_render_opts()
         self.mark("prepare", "done", 100)
+
+    def _check_truncated(self, cfg: dict, probed: list[tuple[Path, dict]]) -> None:
+        """查「文件头写的长度」和「真的读得出来多少」差多少。
+
+        只拷了一半的 mp4（moov 在前）头里照写 42.0s，实际只有 1.3s 画面。拼接时
+        ffmpeg 只拼得进那 1.3 秒，成片就凭空少掉一整段——而日志一路都在报「各段
+        元数据之和 227.8s」，用户看到的却是「选了不剪片，最后只有第一段」。
+
+        这种事只能点名、不能猜：文件坏了谁都补不出来，继续剪只会白跑一遍。
+        """
+        bad = []
+        self.log("素材体检：核对每条「文件头写的长度」和「真读得出来多少」（只读不解码）")
+        for v, info in probed:
+            real = real_duration(cfg, v)
+            if real <= 0:
+                continue          # 数不出包（读不了）就交给后面正式报错，别在这里瞎猜
+            gap = info["duration"] - real
+            # 5% 或 2 秒以内算正常抖动：VFR 素材按平均帧率折算本来就有零头
+            if gap > max(2.0, info["duration"] * 0.05):
+                bad.append((v, info["duration"], real, gap))
+        if not bad:
+            return
+        for v, meta, real, gap in bad:
+            self.log(f"  [坏文件] {v.name}：头里写 {meta:.1f}s，"
+                     f"实际只读得到 {real:.1f}s（少 {gap:.1f}s 的画面）")
+        names = "、".join(v.name for v, *_ in bad)
+        total_gap = sum(g for *_, g in bad)
+        self.degrade("source.truncated",
+                     f"{names} 没拷完：文件头写着长度，实际内容只有一小段。"
+                     "拼接会凭空少掉这些秒——多半是拷贝中断或导出没结束，"
+                     "重新拷一份/重导一次再来跑")
+        raise RuntimeError(
+            f"素材没拷完：{names} 的文件头写着完整时长，实际只有一小段"
+            f"（一共少 {total_gap:.1f}s）。拼接只能拼进读得出来的部分，"
+            "成片里那一段会几乎不存在——先把这几条重新拷一份再跑")
 
     def _remember(self, probed: list[tuple[Path, dict]]) -> None:
         """把这次用的素材记进素材库（P5）。
@@ -1062,6 +1562,11 @@ class Job:
         opts = {"music": self.music, "burn_subs": self.burn_subs,
                 "mute_source": self.mute_source, "cover": self.cover,
                 "cover_title": self.cover_title, "topic": self.topic,
+                # 重渲也要按原设置：离线决定封面起标题走不走线上，
+                # 不剪片决定旁白说完收不收画面（重渲本来不收，记着是为了页面读得回来）。
+                "no_cut": self.no_cut, "offline": self.offline,
+                # 逐条设置也记着：重渲时页面要读得回来，虽然逐段避让不套用（时间线改过了）
+                "clips": self._clip_opts(),
                 "videos": self.videos}
         try:
             work = self.edit_dir / ".work"
@@ -1147,6 +1652,18 @@ class Job:
         out = self.edit_dir / "_merged.mp4"
         total = sum(i["duration"] for i in infos)
 
+        # P28：每条素材自己的「保留原声」。没单独设过的跟全局走；
+        # 设成「不要」的那几段在这里就换成等长静音——不然合并后再想单独静音，
+        # 得对整条时间线做区间音量，反而容易切错位置。
+        keeps = self._audio_keeps()
+        if len(keeps) != len(vids):
+            keeps = [not self.mute_source] * len(vids)
+        for i, k in enumerate(keeps):
+            if not k:
+                why = ("这条设了「不要原声」" if self._clip_opts()[i]["keep_audio"] is False
+                       else "整体关掉了原片声音")
+                self.log(f"第{i+1}段 {vids[i].name}：原声不留（{why}），换成同样长的静音")
+
         inputs: list[str] = []
         for v in vids:
             inputs += ["-i", str(v.resolve())]
@@ -1158,7 +1675,7 @@ class Job:
             parts.append(
                 f"[{i}:v]{canvas.fit_chain(fit, w, h, str(i))},"
                 f"setsar=1,fps={fps},format=yuv420p[v{i}]")
-            if info["has_audio"]:
+            if info["has_audio"] and keeps[i]:
                 src = f"[{i}:a]"
             else:
                 silent_inputs += ["-f", "lavfi", "-t", f"{max(0.1, info['duration']):.3f}",
@@ -1185,14 +1702,39 @@ class Job:
         if code != 0 or not out.exists():
             raise RuntimeError("拼接失败，见上方 ffmpeg 输出")
         self.mark("merge", "done", 100)
-        self.log(f"拼接完成 → {out.name}（{total:.1f}s）")
+
+        # 报**实测**而不是把各段元数据加起来：元数据会说谎（半拷的文件头照样写 42.0s），
+        # 而「日志写 227.8s、成片只有 187.0s」正是用户上次遇到的那一幕。
+        real = real_duration(cfg, out)
+        if real and total - real > 2.0:
+            short = [f"{v.name}（头写 {i['duration']:.1f}s）"
+                     for v, i in zip(vids, infos)]
+            raise RuntimeError(
+                f"拼接只出来 {real:.1f}s，比各段之和 {total:.1f}s 少了 {total-real:.1f}s："
+                f"有一段素材实际读不到头里写的长度（{'、'.join(short)}）。"
+                "多半是文件没拷完/导出中断。把短的那段重新拷一份再跑——"
+                "这种文件继续剪下去，成片里就只有前面那几段")
+        self.log(f"拼接完成 → {out.name}（实测 {real:.1f}s）" if real
+                 else f"拼接完成 → {out.name}（{total:.1f}s）")
+
+        # 每段在成片时间线上的位置：字幕按段避让、体检按段说话，都要用它
+        spans, at = [], 0.0
+        for o, info in zip(self._clip_opts(), infos):
+            end = at + float(info["duration"])
+            spans.append({"name": o["name"], "start": round(at, 3), "end": round(end, 3),
+                          "keep_audio": o["keep_audio"], "keep_subs": o["keep_subs"],
+                          "note": o["note"]})
+            at = end
+        self._clip_spans = spans
         return out
 
     def _collect_outputs(self) -> None:
         assert self.edit_dir
         # 下载名按主题走：final.mp4 存进手机相册过两天就分不清是哪条片子了。
         # 盘上还是原来的文件名（体检、编辑器、重渲都按它找），只改下载时用的名字。
-        base = slices.safe_stem(self.topic, Path(self.videos[0]).stem if self.videos else "成片")
+        # 主题是剥过的（见 _topic_for_ai）：整句原样拿来，文件名会是一串被切一半的话。
+        base = slices.safe_stem(self._topic_for_ai(),
+                                Path(self.videos[0]).stem if self.videos else "成片")
         out: list[dict] = []
         for name, label, mime, dl in (
                 ("final.mp4", "成片", "video/mp4", f"{base}.mp4"),
@@ -1202,7 +1744,9 @@ class Job:
                 ("voiceover.txt", "旁白稿", "text/plain", f"{base}-旁白.txt"),
                 ("edl.json", "剪辑清单", "application/json", f"{base}-剪辑清单.json")):
             p = self.edit_dir / name
-            if p.exists():
+            # 0 字节的附属产物不列：按音频剪（不转写）时 srt 会是空文件，
+            # 列出来点下载只得到一个空文件，比没有更让人困惑。成片本身不在此列。
+            if p.exists() and (p.stat().st_size > 0 or mime == "video/mp4"):
                 out.append({"name": name, "label": label, "size": _human(p.stat().st_size),
                             "dl": dl,
                             "url": f"/api/jobs/{self.id}/file/{name}", "mime": mime})

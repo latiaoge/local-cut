@@ -50,6 +50,51 @@ def list_models(conf: dict) -> list[str]:
     return [m["name"] for m in (r.json().get("models") or []) if m.get("name")]
 
 
+def _probe(conf: dict) -> tuple[bool, str]:
+    """探一次「这台机器上模型到底能不能用」，返回 (能不能, 不能的原因)。
+
+    只做最便宜的那一下：
+      · 本地 Ollama → 拉 /api/tags 看服务在不在、模型装没装（实测 0.1s）；
+      · 线上 → 发一条只有一个字的请求，max_tokens=1（不生成内容，只验通）。
+    不拿「发一句正式请求」当探测：9B 冷启动要几十秒，那等于每条片子先空等一轮。
+    """
+    if _is_ollama(conf):
+        base = conf["api_base"].split("/api/")[0]
+        try:
+            r = requests.get(base + "/api/tags", timeout=5)
+            r.raise_for_status()
+            names = [str(m.get("name") or "") for m in (r.json().get("models") or [])]
+        except Exception as e:  # noqa: BLE001 - 连不上就是连不上，原因只要一句
+            return False, f"本地模型服务连不上（{type(e).__name__}）"
+        want = str(conf.get("model") or "")
+        # Ollama 的 model 带 :latest 后缀，只比冒号前面那截
+        if not any(n == want or n.split(":")[0] == want.split(":")[0] for n in names if n):
+            return False, f"本地服务上没装 {want}"
+        return True, ""
+
+    if not conf.get("api_key"):
+        return False, "线上没配 api_key"
+    try:
+        r = requests.post(conf["api_base"],
+                          json={"model": conf["model"], "max_tokens": 1, "temperature": 0,
+                                "messages": [{"role": "user", "content": "1"}]},
+                          headers={"Authorization": f"Bearer {conf['api_key']}"},
+                          timeout=8)
+        r.raise_for_status()
+    except Exception as e:  # noqa: BLE001
+        return False, f"线上模型连不上（{type(e).__name__}）"
+    return True, ""
+
+
+def ready(cfg: dict, mode: str | None = None) -> tuple[bool, str]:
+    """模型现在能不能用。给「得先决定走哪条路」的调用方用（plan 按音频剪、管线选步骤）。
+
+    每次现探、不做进程内缓存：用户可能刚把模型修好就点重跑，缓存住一个旧的 False
+    只会让人以为「怎么修都没用」。探测本身只要 0.1s（本地）到 1s（线上）。
+    """
+    return _probe(config.llm_conf(cfg, mode))
+
+
 def _call_openai(conf: dict, messages: list[dict]) -> str:
     body = {"model": conf["model"], "messages": messages, "temperature": 0.2}
     headers = {"Content-Type": "application/json",

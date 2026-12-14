@@ -314,6 +314,18 @@
   .file .idx{color:var(--accent); font:11px var(--mono); font-variant-numeric:tabular-nums; width:16px}
   .file .name{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .file .sz{color:var(--muted); font:10.5px var(--mono)}
+  /* 逐条设置：每条素材两行——上行开关，下行一句话备注 */
+  .clips{display:flex; flex-direction:column; gap:2px; margin:0 0 8px}
+  .clips .cap{color:var(--muted); font:10px var(--mono); letter-spacing:.06em; margin:2px 0 3px}
+  .clip{display:grid; grid-template-columns:15px minmax(0,1fr) 92px 108px; gap:5px;
+    align-items:center; padding:4px 0; border-bottom:1px dashed rgba(0,229,255,.07)}
+  .clip:last-child{border-bottom:0}
+  .clip .idx{color:var(--accent); font:10.5px var(--mono)}
+  .clip .nm{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px}
+  .clip select{font-size:11px; padding:2px 3px; background:#071019; color:var(--fg);
+    border:1px solid var(--line); border-radius:2px; min-width:0}
+  .clip input{grid-column:1 / -1; font-size:11.5px; padding:3px 6px; background:#071019;
+    color:var(--fg); border:1px solid var(--line); border-radius:2px; margin:1px 0 2px}
   .empty{
     border:1px dashed var(--line); border-radius:0; padding:17px; text-align:center;
     color:var(--muted); font:12px var(--mono); margin-bottom:8px; letter-spacing:.05em;
@@ -851,6 +863,7 @@
     <section class="panel">
       <h2><span class="mod">MOD-01</span><span class="ttl">素材</span><span class="badge" id="vcount" style="margin-left:auto">0 条</span></h2>
       <div class="files" id="videos"></div>
+      <div id="clipOpts" class="clips" hidden></div>
       <div class="row">
         <button id="pickVideo" class="grow">选择视频…</button>
         <button id="pickLib" class="grow" title="用过的素材都在这儿，不用再一层层翻目录">素材库…</button>
@@ -892,13 +905,23 @@
 
     <section class="panel" data-mode="edit">
       <h2><span class="mod">MOD-03</span><span class="ttl">主题与旁白</span></h2>
-      <textarea id="topic" placeholder="一句话说清这条片子讲什么，例如：拖延症的危害，劝人别再拖&#10;留空也能剪，AI 只按通用规则删废话。"></textarea>
-      <p class="hint">主题只影响「哪些废话该删」，不会让模型多删你的观点；素材没人声时，旁白也按它挑重点。</p>
+      <textarea id="topic" placeholder="一句话说清这条片子讲什么，例如：拖延症的危害，劝人别再拖&#10;后面可以接着写要求：旁白要符合主题 / 标题要短&#10;要留住某几秒也写在这里：保留前面10秒 / 结尾保留5秒&#10;整条不想剪就写：不用剪片直接成片&#10;留空也能剪，AI 只按通用规则删废话。"></textarea>
+      <p class="hint">一格写三件事，按句子结构分开：「这是什么」是主题；「旁白要…／标题要…」是要求，交给写稿和封面照做；「保留前面10秒」是剪法，「不用剪片直接成片」也是剪法（整条不剪、只拼接）。<br>主题、要求、剪法都不会进文件名和封面——成片叫「主题.mp4」，不会变成一串带着指令的长名字。</p>
+      <label class="check" style="margin:12px 0 6px">
+        <input type="checkbox" id="noCut">
+        不剪片，直接出片（多条素材只拼接、不删减；旁白 / 字幕 / 封面照做）
+      </label>
+      <p class="hint" style="margin:0">等价写法：在主题里写「不用剪片直接成片」。勾上就不转写、不挑剪，整条画面原样进成片。</p>
       <label class="check" style="margin:12px 0 6px">
         <input type="checkbox" id="autoVoice" checked>
         自动配旁白（AI 先看画面，再按主题写稿）；关掉原片声音时一定会配
       </label>
       <textarea id="script" style="min-height:60px" placeholder="想自己写稿就填这里；留空由 AI 按主题写。素材里本来有人声、又保留原声时不会配音（两个人在讲同一件事）；关掉原片声音则会配。"></textarea>
+      <label class="check" style="margin:12px 0 6px">
+        <input type="checkbox" id="offlineOnly">
+        只用本机离线能力（模型 / 转写 / 配音都不联网）
+      </label>
+      <p class="hint" style="margin:0">勾上后模型只连本地服务，配音改用 Windows 本机语音；本地模型没跑起来就按人声剪，不会偷偷回落到线上。</p>
     </section>
 
     <section class="panel" data-mode="edit">
@@ -1289,6 +1312,7 @@ function renderVideos() {
   $('go').disabled = S.videos.length === 0;
   $('sampleRatio').disabled = S.videos.length === 0;
   $('convGo').disabled = S.videos.length === 0;
+  renderClipOpts();
   keySync();
   syncOutDir();
   SESSION.save();          // 素材增删排序都过这里：顺手把现场存下来
@@ -1296,6 +1320,44 @@ function renderVideos() {
 
 /* 监视框：把素材按 Range 喂给 <video>（服务端 /api/media），能播也能拖。
    选完素材先在这儿看一眼，比出片后才发现「选错文件 / 原片本来就是成品」便宜得多。*/
+// 逐条设置（P28）：三态。「跟全局」= 不传值，让服务端按上面的总开关算。
+// 为什么不只用文字：声音和字幕是「要不要」的二选一，写文章反而要猜；
+// 为什么不只用开关：「第 2 段讲产品演示」这种话说不出开关，只能写。
+function renderClipOpts() {
+  const box = $('clipOpts');
+  if (!S.videos.length) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  const tri = v => (v === true ? '1' : v === false ? '0' : '');
+  const sel = (val, opts) => opts.map(([k, t]) =>
+    `<option value="${k}"${val === k ? ' selected' : ''}>${t}</option>`).join('');
+  box.innerHTML = '<div class="cap">逐条设置 · 默认跟随上面的总开关</div>'
+    + S.videos.map((v, i) => `
+      <div class="clip">
+        <span class="idx">${i + 1}</span>
+        <span class="nm" title="${escapeHtml(v.path)}">${escapeHtml(v.name)}</span>
+        <select data-ca="${i}" title="这一段要不要它自己的声音">
+          ${sel(tri(v.keep_audio), [['', '原声 跟全局'], ['1', '留原声'], ['0', '去原声']])}
+        </select>
+        <select data-cs="${i}" title="这一段要不要盖我们的字幕">
+          ${sel(tri(v.keep_subs), [['', '字幕 跟全局'], ['1', '正常烧字幕'], ['0', '原片自带，别盖']])}
+        </select>
+        <input type="text" data-cn="${i}" value="${escapeHtml(v.note || '')}"
+               placeholder="这一段讲什么（只给写稿看，可留空）">
+      </div>`).join('');
+  const set = (i, key, val) => { const v = S.videos[i]; if (v) { v[key] = val; SESSION.save(); } };
+  box.querySelectorAll('[data-ca]').forEach(el => el.onchange = () =>
+    set(+el.dataset.ca, 'keep_audio', el.value === '' ? null : el.value === '1'));
+  box.querySelectorAll('[data-cs]').forEach(el => el.onchange = () =>
+    set(+el.dataset.cs, 'keep_subs', el.value === '' ? null : el.value === '1'));
+  box.querySelectorAll('[data-cn]').forEach(el => el.oninput = () =>
+    set(+el.dataset.cn, 'note', el.value));
+  // 三段都没动过就不占地方：老用户看到的界面和以前一模一样
+  const touched = S.videos.some(v => v.keep_audio != null || v.keep_subs != null || (v.note || ''));
+  box.querySelector('.cap').textContent = touched
+    ? '逐条设置 · 改过的段会按这里的来'
+    : '逐条设置 · 默认跟随上面的总开关';
+}
+
 function showPreview(i) {
   const p = $('srcPlayer');
   const v = (i == null) ? null : S.videos[i];
@@ -1704,15 +1766,18 @@ function renderOutputs(snap) {
     (vid ? `<video src="${vid.url}" controls preload="metadata"></video>` : '') +
     (cover ? `<img class="cover" src="${cover.url}" alt="封面">` : '') +
     `<div class="actions">
-      ${snap.outputs.map(o => `<a href="${o.url}"${dlAttr(o)}><button>下载 ${o.label}</button></a>`).join('')}
+      ${snap.outputs.map(o => `<a${dlHref(o.url, o.dl)}><button>下载 ${o.label}</button></a>`).join('')}
       ${others.map(o => `<span class="hint">${o.name} · ${o.size}</span>`).join('')}
     </div>`;
 }
 
-/* 下载用的文件名：后端给 dl（按主题起的名），没有就退回原名。
-   不给 download 属性时浏览器会用 URL 末段，也就是 final.mp4 / 01.mp4 这种通用名。 */
-function dlAttr(o) {
-  return o.dl ? ` download="${escapeHtml(o.dl)}"` : ' download';
+/* 下载链接：?dl= 让服务端把名字写进响应的 Content-Disposition。
+   只给 <a download="..."> 不管用——响应头里的 filename 优先级更高，
+   成片一直被浏览器存成 final.mp4（URL 末段），跟主题起的名对不上。 */
+function dlHref(url, dl) {
+  if (!dl) return ` href="${url}" download`;
+  const q = url + (url.includes('?') ? '&' : '?') + 'dl=' + encodeURIComponent(dl);
+  return ` href="${q}" download="${escapeHtml(dl)}"`;
 }
 
 /* 日志上限：ffmpeg 一次能刷几千行，DOM 只留最后这么多，超了整块重画一次 */
@@ -1916,6 +1981,15 @@ $('go').onclick = async () => {
       burn_subs: $('burnSubs').checked,
       voiceover: $('autoVoice').checked,
       mute_source: !$('keepAudio').checked,
+      no_cut: $('noCut').checked,
+      offline: $('offlineOnly').checked,
+      // 逐条设置：null = 跟随上面的总开关（服务端按「保留原片声音」算）
+      clips: sl ? [] : S.videos.map(v => ({
+        path: v.path,
+        keep_audio: v.keep_audio == null ? null : !!v.keep_audio,
+        keep_subs: v.keep_subs == null ? null : !!v.keep_subs,
+        note: v.note || '',
+      })),
       script: $('script').value,
       cover: $('makeCover').checked,
       cover_title: $('coverTitle').value,
@@ -1953,6 +2027,9 @@ $('go').onclick = async () => {
 function sliceUiSync() {
   const on = $('sliceOn').checked;
   $('sliceOpts').hidden = !on;
+  // 切片是「从长片里挑高光」，跟「不剪片」正好相反，两条路不能同时选。
+  $('noCut').disabled = on;
+  $('noCut').title = on ? '切片模式本身就是挑着剪，不能同时选「不剪片」' : '';
   $('go').textContent = on ? '开始切片' : '开始剪辑';
 }
 $('sliceOn').onchange = () => { sliceUiSync(); SESSION.save(); };
@@ -1977,9 +2054,9 @@ function renderSliceOutputs(snap) {
           <div class="candmeta">${o.size} · ${o.name}</div>
           <div class="actions">
             <button class="playclip">▶ 播放</button>
-            <a href="${o.url}"${dlAttr(o)}><button>下载片子</button></a>
-            ${o.srt ? `<a href="${o.srt}" download="${escapeHtml(o.srt_dl || '')}"><button>下载字幕</button></a>` : ''}
-            ${o.cover ? `<a href="${o.cover}" download="${escapeHtml(o.cover_dl || '')}"><button>下载封面</button></a>` : ''}
+            <a${dlHref(o.url, o.dl)}><button>下载片子</button></a>
+            ${o.srt ? `<a${dlHref(o.srt, o.srt_dl)}><button>下载字幕</button></a>` : ''}
+            ${o.cover ? `<a${dlHref(o.cover, o.cover_dl)}><button>下载封面</button></a>` : ''}
           </div>
         </div>
       </div>`).join('');
@@ -4048,13 +4125,17 @@ const SESSION = {
   ready: false,                          // 恢复完成前不许写，否则 startup 那次 renderVideos 会把存档冲成空
   FIELDS: ['topic', 'ratio', 'fit', 'res', 'script', 'subFont', 'coverFont', 'coverTitle',
            'sliceWant', 'sliceMin', 'sliceMax'],
-  FLAGS: ['burnSubs', 'keepAudio', 'autoVoice', 'makeCover', 'sliceOn'],
+  FLAGS: ['burnSubs', 'keepAudio', 'autoVoice', 'makeCover', 'sliceOn',
+          'noCut', 'offlineOnly'],
 
   save() {
     if (!this.ready) return;
     const d = {
       v: 1, job: S.job || '', dir: S.editDir || '', sl: S.lastSlice || '', f: {}, c: {},
-      videos: S.videos.map(v => ({ name: v.name, path: v.path, size: v.size || '' })),
+      videos: S.videos.map(v => ({ name: v.name, path: v.path, size: v.size || '',
+        keep_audio: v.keep_audio == null ? null : v.keep_audio,
+        keep_subs: v.keep_subs == null ? null : v.keep_subs,
+        note: v.note || '' })),
       music: S.music ? { name: S.music.name, path: S.music.path, size: S.music.size || '' } : null,
     };
     for (const id of this.FIELDS) { const e = $(id); if (e) d.f[id] = e.value; }
@@ -4339,7 +4420,7 @@ $('rsNo').onclick = () => $('rsOv').classList.remove('show');
 /* 参数改了也存下来：刷新后不该退回默认值 */
 ['topic', 'ratio', 'fit', 'res', 'script', 'subFont', 'coverFont', 'coverTitle',
  'sliceWant', 'sliceMin', 'sliceMax',
- 'burnSubs', 'keepAudio', 'autoVoice', 'makeCover'].forEach(id => {
+ 'burnSubs', 'keepAudio', 'autoVoice', 'makeCover', 'noCut', 'offlineOnly'].forEach(id => {
   const e = $(id);
   if (e) e.addEventListener('change', () => SESSION.save());
 });

@@ -140,6 +140,13 @@ def load() -> dict:
         cfg["ffprobe"] = os.environ["VU_FFPROBE"]
     if os.environ.get("VU_LLM_MODE"):
         cfg["llm"]["mode"] = os.environ["VU_LLM_MODE"]
+    # 离线开关（页面勾「只用本机离线能力」→ pipeline 给每个子进程带 VU_OFFLINE=1）：
+    # 模型只连本地、永不回落到线上。放在 VU_LLM_MODE 之后，因为「不联网」是硬承诺，
+    # 不能被别的开关改回 online。配音由 LOCAL_CUT_TTS=local 一起钉住（tts.py 里读）；
+    # 转写本来就是本地 faster-whisper，不联网。
+    if os.environ.get("VU_OFFLINE", "").strip() not in ("", "0", "false", "False"):
+        cfg["llm"]["mode"] = "local"
+        cfg["llm"]["fallback_to_online"] = False
     if os.environ.get("VU_LLM_MODEL"):
         cfg["llm"][cfg["llm"]["mode"]]["model"] = os.environ["VU_LLM_MODEL"]
     if os.environ.get("VU_LLM_API_BASE"):

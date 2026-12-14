@@ -33,26 +33,144 @@ except ImportError:
 
 FONT_BOLD = Path(r"C:\Windows\Fonts\msyhbd.ttc")
 
+# 提示词里**不许出现任何具体素材词**（产品名、物体名、「自动剪辑」这类示范短语）。
+# P21 的旁白示范让模型在静物素材上抄出「鸽子」，这里同一个病：第一版规则写了
+# 「主题写 LOCAL CUT 就不要写成本地部署」，结果主题换成「拖延症的危害」时，
+# 模型照样从提示词里捡走 LOCAL CUT / 本地部署 / 自动剪辑，拼出
+# 「拖延症让你错过自动剪辑」——连短提示词做对照才看出来。
+# 所以规则只描述「该怎么做」，一个例子都不给；跑题由 off_topic() 兜。
 TITLE_PROMPT = """主题：{topic}
 给这条短视频起一个封面标题，用来当封面大字。
 要求：
 1. 6~9 个字，超过 10 个字作废（封面只有一行，字多了就小到看不清）
 2. 直接说人话，具体、有信息，不要「震惊」「必看」「YYDS」这类标题党套话
-3. 不加书名号、不加引号、不加标点
+3. 标题用中文写。主题里的英文名、型号原样夹在标题里可以，但不能整条标题只有它；
+   主题说的那件事（在做什么、有什么用、有什么后果）必须写出来
+4. 标题里的每个词都得是主题里有的，不许从别处拿词
+5. 不加书名号、不加引号、不加标点
 输出 JSON：{"title": "标题", "alternatives": ["备选1", "备选2"]}
 只输出 JSON。"""
 
 
-def _pick_short(title: str, alternatives: list[str]) -> str:
-    """模型经常写到 11~12 字。三个候选里挑最接近 8 字的那个，都比 10 字长才算失败。"""
-    cands = [c for c in [title, *alternatives] if 4 <= len(c) <= 10]
-    return min(cands, key=lambda c: abs(len(c) - 8)) if cands else ""
+def off_topic(topic: str, title: str) -> str:
+    """标题跟主题对不上就返回原因，对得上返回空串。
+
+    只比字面、不比语义，所以换任何素材都成立。主题有中文时判三条：
+
+      · 标题一个汉字都没有 → 它只抄了产品名。实测这一单模型给过
+        「LOCAL CUT AI」，封面压上这一行，等于没说这条片子讲什么；
+      · 标题里的英文词在主题里没有 → 那个词是从别处来的。这一条抓的是
+        主题外的专有名词（别的片子的产品名、型号）混进标题；
+      · 标题的汉字跟主题的汉字没有一个相邻两字相同 → 换了套说法，跑了。
+        实测「本地部署 AI」对「LOCAL CUT AI自动剪辑演示」就是零片：
+        LOCAL 被意译成「本地」，而这条片子的信息量在「自动剪辑演示」上。
+
+    不加「比例要到多少」这类阈值：同义改写天然命中少，「拖延症导致工作延误」
+    对「拖延症的危害」只有两片（20%），那是个好标题，不该被换掉。
+    真正的防线在提示词——示范词会让模型直接抄进正文（见 TITLE_PROMPT 注释）。
+
+    主题没有中文时一条都不判：纯英文主题的标题本来就该是英文。
+    """
+    cn_topic = "".join(re.findall(r"[\u4e00-\u9fff]+", topic or ""))
+    if len(cn_topic) < 2:
+        return ""
+    if not re.search(r"[\u4e00-\u9fff]", title or ""):
+        return "标题里没有一个汉字，只抄了产品名"
+
+    known = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", topic or "")}
+    for w in re.findall(r"[A-Za-z]{2,}", title or ""):
+        if w.lower() not in known:
+            return f"标题里的「{w}」主题里没有"
+
+    cn_title = "".join(re.findall(r"[\u4e00-\u9fff]+", title or ""))
+    if len(cn_title) < 2:
+        return ""
+    grams = {cn_title[i:i + 2] for i in range(len(cn_title) - 1)}
+    hit = grams & {cn_topic[i:i + 2] for i in range(len(cn_topic) - 1)}
+    return "" if hit else "跟主题没有一个共同的字"
 
 
-def auto_title(cfg: dict, topic: str) -> dict:
-    prompt = TITLE_PROMPT.replace("{topic}", topic or "通用短视频")
-    info: dict = {}
-    for attempt in (0, 1):
+def _from_topic(topic: str) -> str:
+    """模型两轮都跑题时，直接用主题当标题（放不下才截一段）。
+
+    主题往往本来就是一句能当标题的话（「孩子要不要上补习班」），丢掉半句反而
+    要走样。整行放不下（超过 13 个字宽）才退一步，取最长的一段连续汉字——
+    「LOCAL CUT AI自动剪辑演示」放得下就原样用，放不下的长句才只剩「自动剪辑演示」。
+    """
+    s = re.sub(r"[（(][^）)]*[）)]", "", topic or "")
+    s = re.sub(r"[，,、；;]+", " ", s).strip()
+    # 英文和汉字之间补一个空格：「AI自动剪辑」挤在一起看不清边界
+    s = re.sub(r"(?<=[A-Za-z0-9])(?=[\u4e00-\u9fff])", " ", s)
+    s = re.sub(r"(?<=[\u4e00-\u9fff])(?=[A-Za-z0-9])", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if _fits_title(s):
+        return s
+    runs = re.findall(r"[\u4e00-\u9fff]{2,}", s)
+    if runs:
+        t = max(runs, key=len)
+        # 还是放不下就从头上砍字、留结尾：一句话的重点通常在后面
+        # （「一场关于…的长谈」砍成「孩子到底该不该上补习班」，而不是「一场关于…」）
+        while t and _width(t) > 13.0:
+            t = t[1:]
+        return t[:TITLE_MAX].strip()
+    words = re.findall(r"[A-Za-z][A-Za-z0-9]*", s)
+    return words[0][:TITLE_MAX] if words else ""
+
+
+def _width(text: str) -> float:
+    """封面一行的视觉宽度，以汉字为单位：一个汉字 1，一个拉丁字母 0.55，空格 0.3。
+
+    按字符数算会把「LOCAL CUT AI 自动剪辑演示」当成 15 个字而丢掉——它其实是
+    12.6 个汉字宽（其中一半是窄的字母），1280 宽的封面放得下，字号还有 91px。
+    """
+    w = 0.0
+    for c in text:
+        if "\u4e00" <= c <= "\u9fff":
+            w += 1.0
+        elif c == " ":
+            w += 0.3
+        else:
+            w += 0.55
+    return w
+
+
+def _fits_title(text: str) -> bool:
+    """这一行上封面会不会小到看不清：中文最多 10 个字，整行不超过 13 个字宽。
+
+    英文名可以额外带上（它不是「字数」，是产品名），但整行宽度仍要收住。
+    纯中文 11 个字（「电火灶真实使用效果展示」）照样拒——那是真写长了。
+    """
+    if len(re.findall(r"[\u4e00-\u9fff]", text)) > 10:
+        return False
+    return 4 <= _width(text) <= 13.0
+
+
+def _pick_short(title: str, alternatives: list[str], topic: str = "") -> str:
+    """从主标题和备选里挑一条：先得贴主题，再看这一行上封面放不放得下。
+
+    以前只按字符数挑：这次那单 3 个候选里「本地部署 AI」正好 8 个字符宽，
+    被当成最合适的那条选中——它跟主题没有一个共同的字。
+    """
+    cands = [c for c in [title, *alternatives] if _fits_title(c) and not off_topic(topic, c)]
+    return min(cands, key=lambda c: abs(_width(c) - 8)) if cands else ""
+
+
+def auto_title(cfg: dict, topic: str, want: str = "") -> dict:
+    """起封面标题。want 是用户写在主题框里的要求（「标题要短」），只影响这一版怎么起。
+
+    两轮：第一轮按主题起，第二轮带上第一版的具体毛病（太长 / 跑题分开说，
+    只说「太长了」，跑题的那版照样跑题）。两轮都不合格就不用模型那句，
+    改从主题里取一段现成的字——封面是这张片子的门面，不许跑题。
+    """
+    base = TITLE_PROMPT.replace("{topic}", topic or "通用短视频")
+    if want.strip():
+        # 放在要求清单后面：模型看的是「6~9 个字」，用户的话不能把它顶掉，
+        # 所以明写「仍然要满足上面那条」，字数超了照样作废。
+        base += f"\n6. 用户另外交代：{want.strip()}（照做，但仍然是 6~9 个字）"
+
+    prompt = base
+    prev = ""
+    for _ in (0, 1):
         raw = llm.chat(cfg, [{"role": "user", "content": prompt}])
         try:
             data = llm.parse_json(raw)
@@ -63,16 +181,28 @@ def auto_title(cfg: dict, topic: str) -> dict:
                          "模型没按 JSON 给封面标题，按第一行原样取，长度可能不合适")
         title = _clean_title(str(data.get("title") or ""))
         alts = [_clean_title(str(a)) for a in (data.get("alternatives") or [])][:3]
-        info = {"title": title, "alternatives": alts}
-        if attempt == 0:
-            short = _pick_short(title, alts)
-            if short:
-                info["title"] = short
-                return info
-            prompt += f"\n\n上一版是「{title}」，太长了。重写，标题和备选都不超过 10 个字。"
-    if not info.get("title"):
+        short = _pick_short(title, alts, topic)
+        if short:
+            return {"title": short, "alternatives": alts}
+
+        why = []
+        if len(title) > TITLE_MAX:
+            why.append(f"{len(title)} 个字，太长")
+        bad = off_topic(topic, title)
+        if bad:
+            why.append(bad)
+        prev = title or prev
+        prompt = (base + f"\n\n上一版是「{title}」，"
+                  + "；".join(why or ["长度或内容不合格"])
+                  + "。按主题重写，标题和备选都不超过 10 个字。")
+
+    fallback = _from_topic(topic)
+    if not fallback:
         raise SystemExit("模型没给出可用标题，请用 --title 指定")
-    return info
+    degrade.note("cover.title_off_topic",
+                 f"模型两轮给的封面标题（「{prev}」）都跟主题「{topic.strip()}」对不上，"
+                 f"这一版封面直接用主题里的「{fallback}」")
+    return {"title": fallback, "alternatives": [], "from_topic": True}
 
 
 def _run(cmd: list[str]) -> None:
@@ -232,11 +362,27 @@ def _timescale(cfg: dict, video: Path) -> int:
     r = subprocess.run([cfg["ffprobe"], "-v", "error", "-select_streams", "v:0",
                         "-show_entries", "stream=time_base", "-of", "csv=p=0", str(video)],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
-    _, _, den = (r.stdout or "").strip().partition("/")
+    # ffprobe 的 csv 输出带尾逗号（`1/90000,`）。早先直接 partition("/") 拿到的是
+    # `90000,`，int() 抛 ValueError → 这里一直返回 0 → 片头按 mp4 默认的 1/15360 编码，
+    # 和正片的 1/90000 对不上：`-c copy` 拼完时间戳被按错的基解释，83.5s 的片子
+    # 出成 251.6s、5fps（1.2~7.05s 一个帧都没有）、关键帧隔 49s。
+    raw = (r.stdout or "").strip().split(",")[0].strip()
+    _, _, den = raw.partition("/")
     try:
         return int(den)
     except ValueError:
         return 0
+
+
+def _duration(cfg: dict, video: Path) -> float:
+    """容器时长（秒）。读不出来算 0，让调用方自己决定要不要当真。"""
+    r = subprocess.run([cfg["ffprobe"], "-v", "error", "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1", str(video)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        return float((r.stdout or "").strip())
+    except ValueError:
+        return 0.0
 
 
 def _cover_key(cfg: dict, edit: Path, args, head: float) -> str:
@@ -257,6 +403,7 @@ def _cover_key(cfg: dict, edit: Path, args, head: float) -> str:
         "edl": seg,
         "joined_size": joined.stat().st_size if joined.exists() else 0,
         "topic": args.topic.strip(), "title": args.title.strip(),
+        "want": (getattr(args, "want", "") or "").strip(),
         "out": args.out, "frame_at": args.frame_at,
         "source": str(args.source or ""), "head": round(head, 3),
         "crf": cfg["render"]["crf_final"], "preset": cfg["render"]["preset"],
@@ -342,6 +489,16 @@ def prepend_cover(cfg: dict, video: Path, still: Path, seconds: float) -> Path:
           "-f", "concat", "-safe", "0", "-i", str(lst),
           "-c", "copy", "-movflags", "+faststart", str(tmp)])
 
+    # 拼完核一遍时长。两段视频轨的 time_base 不一致时 `-c copy` 不会报错，
+    # 只是把时间戳按错的基解释，整条片子被拉长几倍还掉到个位数帧率。
+    # 这种片子能播、能上传、体检也只看得出「时长差 +208s」，最容易当成成品交出去——
+    # 宁可在这一步失败，也不写进 final.mp4。
+    want = seconds + _duration(cfg, src)
+    got = _duration(cfg, tmp)
+    if got and want and abs(got - want) > 0.5:
+        raise SystemExit(f"拼封面后时长不对：期望 {want:.2f}s，实际 {got:.2f}s"
+                         f"（片头 time_base 1/{ts or 15360} 跟正片没对上）")
+
     # 字幕跟着画面一起后移，否则封面这两秒会把整条字幕顶到画面外面去。
     # 先写临时文件、两边都成了才落盘：贴帧失败时字幕不能自己先移过去。
     tmp_srt = work / "with_head.srt"
@@ -377,6 +534,8 @@ def main() -> None:
     ap.add_argument("--edit-dir", type=Path, default=None)
     ap.add_argument("--topic", default="")
     ap.add_argument("--title", default="")
+    ap.add_argument("--want", default="",
+                    help="主题框里写的要求原话（「标题要短」），起标题时照做")
     ap.add_argument("--frame-at", type=float, default=None, help="指定取帧时间（秒）")
     ap.add_argument("--source", default=None,
                     help="抽帧来源，默认用传入的成片；给了未烧字幕的画面就抽那个")
@@ -406,11 +565,18 @@ def main() -> None:
             cached = json.loads(cmark.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             cached = {}
-        if cached.get("key") == ckey:
+        stale = ""
+        if cached.get("key") == ckey and not args.title.strip():
+            # 缓存里的标题也要过一遍跑题判据：上一版就是错的（「本地部署 AI」），
+            # 重跑时不能因为画面没变就把那行字抄回来
+            stale = off_topic(args.topic, cached.get("title") or "")
+        if cached.get("key") == ckey and not stale:
             print(f"封面沿用上次的（{args.out}）：画面构成没变，不重抽帧、不重起标题", flush=True)
             if head > 0:
                 prepend_cover(cfg, video, edit / args.out, head)
             return
+        if stale:
+            print(f"封面缓存作废：上次的标题「{cached.get('title')}」{stale}，这一版重新起", flush=True)
 
     if args.frame_at is not None:
         p = work / "frame_fixed.jpg"
@@ -428,12 +594,13 @@ def main() -> None:
     if args.title.strip():
         info = {"title": _clean_title(args.title), "alternatives": []}
     else:
-        info = auto_title(cfg, args.topic)
+        info = auto_title(cfg, args.topic, args.want)
 
     print(f"取帧 {at:.2f}s（{chosen.name}）", flush=True)
     if ranked:
         print("候选：" + ", ".join(f"{r['at']}s={r['score']}" for r in ranked[:4]), flush=True)
-    print(f"标题：{info['title']}", flush=True)
+    print(f"标题：{info['title']}"
+          + ("（模型那两版跑题了，按主题取的）" if info.get("from_topic") else ""), flush=True)
 
     out = compose(chosen, info["title"], edit / args.out, args.font)
 

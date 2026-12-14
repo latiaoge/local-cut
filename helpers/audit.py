@@ -180,6 +180,13 @@ def check_pace(cfg: dict, edl: dict) -> dict:
     if not segs:
         return _item("pace", "节奏", "warn", None, "没有 EDL，量不出镜头长短")
     longest, avg = max(segs), sum(segs) / len(segs)
+    if (edl.get("mute") or {}).get("mode") == "keep":
+        # 「不剪片」是用户点名的选择：整条一段到底本来就该是这样，
+        # 判成「不合格」等于每条不剪片的片子都交不出去（182 秒的演示片、
+        # 直播回放都走这条路）。这里只提醒一句，不给结论扣分。
+        return _item("pace", "节奏", "warn", round(longest, 2),
+                     f"不剪片：整条 {longest:.1f}s 一段到底，这是你选的结果，不是缺陷"
+                     "（想让画面有变化，就取消「不剪片」再跑一遍）")
     warn_th = float(cfg["audit"]["longest_segment_warn"])
     fail_th = float(cfg["audit"]["longest_segment_fail"])
     status = "fail" if longest > fail_th else "warn" if longest > warn_th else "ok"

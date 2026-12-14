@@ -10,6 +10,9 @@ import re
 from pathlib import Path
 
 PUNCT_BREAK = "，。！？；：、,.!?;:…"
+# 上一条字幕撑到下一句开口的最长跨度（秒）。句子里的停顿长不过这么多，
+# 再长就是两句之间真的空着，让它黑着才对。
+HOLD_GAP = 0.6
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 
@@ -84,6 +87,7 @@ def build_cues(words: list[dict], max_chars: int = 14, gap_break: float = 0.35,
     """一条字幕的容量是 max_chars × max_lines，先按停顿和标点断，超容量才硬断。"""
     limit = max_chars * max_lines
     cues: list[dict] = []
+    segs: list[int | None] = []
     cur: list[dict] = []
 
     def flush() -> None:
@@ -96,6 +100,7 @@ def build_cues(words: list[dict], max_chars: int = 14, gap_break: float = 0.35,
             if (part[-1]["end"] - part[0]["start"]) < 0.15:
                 continue
             cues.append({"start": part[0]["start"], "end": part[-1]["end"], "text": text})
+            segs.append(part[-1].get("seg"))
         cur.clear()
 
     for w in words:
@@ -118,6 +123,14 @@ def build_cues(words: list[dict], max_chars: int = 14, gap_break: float = 0.35,
             flush()
         cur.append(w)
     flush()
+
+    # 句子里的停顿不留黑：旁白在逗号上要停半拍（edge 实测 0.33s、本机语音 0.45s），
+    # 超过 0.35s 的断句会把上一条提前收掉，画面就是「字闪一下没了」，一句话闪两三次。
+    # 同一段里把上一条撑到下一句开口；跨剪切点（seg 不同）不撑——那是两段画面。
+    for i in range(len(cues) - 1):
+        gap = cues[i + 1]["start"] - cues[i]["end"]
+        if 0 < gap <= HOLD_GAP and segs[i] == segs[i + 1]:
+            cues[i]["end"] = cues[i + 1]["start"]
 
     if max_lines > 1:
         for c in cues:

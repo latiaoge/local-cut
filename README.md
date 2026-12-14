@@ -141,7 +141,6 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 ```
 .
-├── SKILL.md              # 完整使用说明（工作流、判据、迭代记录）
 ├── config.example.json   # 配置模板
 ├── helpers/              # 核心剪辑脚本（probe/transcribe/plan/render/bgm/cover/audit...）
 ├── web/                  # Web 界面与后端（server.py / pipeline.py / start.bat）

@@ -3,6 +3,9 @@
 只暴露一个后端协议：synth(text, voice, rate) -> (mp3, duration, words)。
 换其它引擎只改 synth()，调用方（pipeline / render）不动。
 
+合成有两条路：先 edge-tts（联网，带词级时间戳），用不了就换本机 SAPI 语音
+（不联网；时间戳是按句/小句/字摊出来的，见 synth_local）。
+
 字数与时长：中文口播实测约 4.3 字/秒。写稿给的是区间，不保证精确，
 超长由调用方按实际时长压缩（atempo），这里只管把话说清楚。
 
@@ -18,6 +21,7 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +36,50 @@ import subtitle
 
 DEFAULT_VOICE = "zh-TW-HsiaoChenNeural"
 
+BACKEND = ""          # 这一条作业最后用成的引擎："edge" / "local"（空 = 还没合成过）
+LOCAL_VOICE = ""      # 本机语音实际用的音色名（写进 voiceover.json，别冒充 edge 音色）
+
+
+def _edge_ready() -> str:
+    """edge-tts 现在能不能用：空串 = 能用，否则一句话说清为什么不能。
+
+    只拉一次音色列表（实测 1.3s）：它同时验证了装包、联网、音色这三件事，
+    比「试合成一句」便宜，也不会在 TTS 服务上留一条垃圾音频。
+    """
+    try:
+        import edge_tts
+    except ImportError:
+        return "没装 edge-tts"
+    try:
+        voices = asyncio.run(asyncio.wait_for(edge_tts.list_voices(), 10))
+    except Exception as e:  # noqa: BLE001 - 断网/接口变更都归到这里
+        return f"连不上（{type(e).__name__}）"
+    if DEFAULT_VOICE not in {str(v.get("ShortName") or "") for v in voices}:
+        return f"音色表里没有 {DEFAULT_VOICE}"
+    return ""
+
+
+def ready() -> tuple[bool, str, str]:
+    """配音现在能不能用：返回 (能不能, 一句说明, 用哪个引擎 edge|local)。
+
+    以前 edge-tts 不可用就等于「这条不配旁白」——它要联网，合成那一步才抛，
+    而那时剪、写、字幕已经全做完。现在断网不再是死路：本机 SAPI 语音还在，
+    降一档接着念（音色差一截、字幕差半拍，但片子有声音）；两条都不行才真配不了。
+    """
+    forced = _forced()
+    if forced == "local":
+        ok, why = local_ready()
+        if not ok:
+            return False, f"指定走本机语音，但本机语音也不行（{why}）", ""
+        return True, f"按 LOCAL_CUT_TTS=local 指定的，音色 {why}", "local"
+    edge_why = _edge_ready()
+    if not edge_why:
+        return True, "", "edge"
+    ok, why = local_ready()
+    if ok:
+        return True, f"edge-tts {edge_why}，改走本机音色 {why}", "local"
+    return False, f"edge-tts {edge_why}；本机语音也不行（{why}）", ""
+
 SYSTEM = (
     "你是短视频口播文案。只输出正文，不要标题、不要分点、不要解释、不要引号、不要括号注释。"
 )
@@ -42,15 +90,15 @@ SYSTEM = (
 # 设备名挨个念一遍（实测 3/3 全是「A 配 B。C 功能全。」）。改成给它三个**要填的槽**
 # （省了什么 / 快在哪 / 省心在哪），它才肯离开「报设备名」这个动作——裸输出 3/3 变卖点。
 BLOCK_PROMPT = """主题：{topic}
-{angle}这是一条 {duration:.0f} 秒短视频的旁白，画面一共 {n} 个镜头，现在只写第 {k} 个（{a:.1f}~{b:.1f} 秒）。
+{want}{angle}这是一条 {duration:.0f} 秒短视频的旁白，画面一共 {n} 个镜头，现在只写第 {k} 个（{a:.1f}~{b:.1f} 秒）。
 这个镜头里真实发生：{what}
 
 先想清楚：按这个主题，这条片子到底在讲哪一件事。旁白从头到尾只讲这一件事。
 
 旁白不是解说词，是有人在旁边顺口说的那句话：
-- 一个镜头只挑**一个**细节说。画面里的人、物、动作、地面、树、天，念到第三样就是报菜名
+- 一个镜头只挑**一个**细节说。画面里的人、物、动作挨个念，念到第三样就是报菜名
 - 必须带你的意思：一个发现、一个反差、一句大实话、一点情绪。只把看到的复述一遍，等于没说
-- 环境（地砖、台阶、树、天色、远景）不写，除非整条片子讲的就是这个地方
+- 环境（背景里的杂物、远处的东西、天色）不写，除非整条片子讲的就是这个地方
 - 写完自检：这句话换一条同类画面也照样成立，说明你只是在描述画面——重写
 
 画面是给你判断「什么能说」的，不是台词本：
@@ -83,6 +131,12 @@ BLOCK_PROMPT = """主题：{topic}
 # 实测（6.8s 喂鸽子）直接写出来的稿是「鸽子低头啄食，行人走过广场。秋天树木金黄，
 # 地面铺满地砖。」：四句全是画面，一句自己的话都没有。有这句在前，才有「它啄一口
 # 就抬头看我一眼」这种话。
+# 示范里**一个能抄的实词都不能留**。教训（12-11）：上一版示范是 12-08 喂鸽子素材的
+# 实测原话（「好：它啄一口就抬头看我一眼」「坏：鸽子和行人在广场上，树木金黄」），
+# 结果「办公桌 + 显示器」这种没有事件可写的画面，模型没话说，就把示范当素材抄了：
+# 三条作业的旁白全在讲鸽子，第一条的视角甚至跟「好」那句一字不差。9B 分不清
+# 「这是示范」和「这是这一条要写的内容」——所以示范只能用不含实物名的通用句，
+# 并明写不许用；出来后还要再核一遍（见 angle_leaks）。
 ANGLE_PROMPT = """主题：{topic}
 画面里真实发生：{facts}
 这条片子 {duration:.0f} 秒，只说得了一件事。
@@ -91,9 +145,65 @@ ANGLE_PROMPT = """主题：{topic}
 - 是你的发现或感觉，不是画面描述：不写「谁在做什么」，不报东西的名字
 - 只讲一件事
 - 一句话，不超过 {n} 字，不要引号，不要解释
-好：它啄一口就抬头看我一眼，怕人又舍不得走
-坏：鸽子和行人在广场上，树木金黄（这是描述画面，不是你的话）
+
+示范（**别的片子**的句子，只示范语气，里面的词一个都不许用）：
+好：我本来没打算停下来，是它让我多看了一眼
+坏：这个在左，那个在右，桌上还摆着别的
 只输出这一句话。"""
+
+# 第二次不带示范：万一模型就是爱抄，宁可不给样子，只给要求。
+ANGLE_PROMPT_BARE = """主题：{topic}
+画面里真实发生：{facts}
+这条片子 {duration:.0f} 秒，只说得了一件事。
+
+先别写旁白，只回答一个问题：如果这条片子是你拍的，你想让人**注意到**什么？
+- 是你的发现或感觉，不是画面描述：不写「谁在做什么」，不报东西的名字
+- 只讲一件事，一句说完，不超过 {n} 字，不要引号，不要解释
+- 画面里没有的东西一律不许出现，也不要提任何示范性质的例子
+只输出这一句话。"""
+
+# 写过的示范原句全留在这里：模型照着哪一版抄都能认出来。
+# 这份清单只记「我们给过模型什么样子」，跟素材是什么类型无关——换任何视频都通用。
+# 不做「鸽子 / 广场 / 地砖」这类具体词黑名单：那是给一条片子打的补丁，
+# 换个素材（写成煎牛排、写成开机画面）就漏，而且下次照样要加词。
+_ANGLE_SAMPLE_TEXTS = (
+    "我本来没打算停下来，是它让我多看了一眼",
+    "这个在左，那个在右，桌上还摆着别的",
+    # 12-08 喂鸽子素材时期的旧示范（12-11 之前一直在用）
+    "它啄一口就抬头看我一眼，怕人又舍不得走",
+    "鸽子和行人在广场上，树木金黄",
+)
+
+
+def _bigrams(text: str) -> set[str]:
+    body = re.sub(r"[^\u4e00-\u9fff]", "", text)
+    return {body[i:i + 2] for i in range(len(body) - 1)}
+
+
+def angle_leaks(txt: str) -> str:
+    """这句「想让人注意到什么」是不是照着示范抄的。返回原因，空串表示干净。
+
+    判据只有一条：跟某句示范原句的 bigram 重合过半就算照抄。
+    阈值拿 12-11 三条真实稿校准过（分母是这句自己的 bigram 数）：
+
+    | 句子 | 对旧示范的重合 | 判定 |
+    |---|---|---|
+    | 「它啄一口就抬头看我一眼，怕人又舍不得走」（一字不差） | 1.00 | 抄 |
+    | 「鸽子啄食时抬头偷看，既怕我又舍不得走」（换了主语） | 0.31 | 抄 |
+    | 「屏幕静止时，只有那抹数字生命在呼吸」（正常人话） | 0.00 | 干净 |
+    | 「它不在的时候，屋里反而更吵」（正常人话） | 0.00 | 干净 |
+
+    所以阈值取 0.3，再要求共用 4 个以上 bigram——短句靠两三个词撞上不算抄。
+    它抓不住「整个换掉说法」的抄，那种靠示范本身不含实词来根治（见 ANGLE_PROMPT 注释）。
+    """
+    got = _bigrams(txt)
+    if not got:
+        return ""
+    for sample in _ANGLE_SAMPLE_TEXTS:
+        shared = got & _bigrams(sample)
+        if len(shared) >= 4 and len(shared) / len(got) >= 0.3:
+            return "几乎照抄示范原句"
+    return ""
 
 
 # 三个方向都按「主题 + 画面事实」给，不假设画面里有产品：
@@ -306,16 +416,16 @@ REVIEW_PROMPT = """主题：{topic}
 只查三件事，确实有才算：
 1. 稿子把画面里没有的东西，写成了看得见、正在发生、或者已经用上的样子
 2. 稿子跑题：讲的是另一件事，跟主题和画面都对不上
-   （例：画面是鸽子在吃东西，稿子却在讲一台设备功能齐全）
-3. 稿子在照本宣科：把画面里的东西一个接一个报出来（人、动作、地面、树、天，三样以上），
+   （例：画面里正在做的是甲，稿子却在讲乙有什么好处）
+3. 稿子在照本宣科：把画面里的东西一个接一个报出来（人、动作、背景，三样以上），
    或者整句只是描述、换一条同类画面也照样成立，没有一句是它自己的看法
-   （例：主题是鸽子吃东西，稿子写「鸽子低头啄食，行人走过广场。秋天树木金黄，地面铺满地砖」）
+   （例：稿子按顺序说「谁站在哪儿、旁边摆着什么、远处是什么颜色」，一样一样点完）
 
 不算：
 - 只提一两个跟主题有关的东西；同一个意思换个说法
 - 程度形容、感叹、号召；明确说「没有 / 看不到 X」的否定说法
 - 画面里确实有这个东西，稿子讲它的用处、好处、能做到什么（是「它能做什么」，
-  不是「它此刻正在做什么」）。实测把这条去掉，「电火灶烧水很快」这种正常卖点
+  不是「它此刻正在做什么」）。实测把这条去掉，「这东西用起来很快」这种正常卖点
   会被判跑题，然后补句、压缩连着跑，稿子反而更差。
 
 只输出一个 JSON，不要解释：
@@ -734,31 +844,54 @@ def angle_of(cfg: dict, topic: str, scene: dict | None, duration: float) -> str:
     直接写稿时模型会把画面逐条念出来（这是「照本宣科」的根）；先让它说一句自己的话，
     写稿时只拿这一句、不拿画面清单，稿子才有立场。定不出来就空着退回直接写，
     不能因为这一步失败就不出片。
+
+    这句会被 block_prompt 以「别扩展、别换」焊进正文，所以它错一次，整篇稿子就错到底
+    （12-11 那次三条作业全在讲鸽子）。因此出来必须过 angle_leaks：
+    抄了示范就换一版不带示范的 prompt 重定，还抄就干脆不用，让稿子回到画面事实上。
     """
     facts = scene_focus(scene) or scene_brief(scene)
-    try:
-        txt = _clean(llm.chat(cfg, [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": ANGLE_PROMPT.format(
-                topic=topic.strip(), facts=facts, duration=duration, n=20)}]))
-    except Exception as e:  # noqa: BLE001 - 失败就退回直接写
-        print(f"  [warn] 没定出这条想讲什么（{type(e).__name__}），直接写稿", flush=True)
+    # 画面一点可写的事实都没读出来时不设视角：没有依据的「想让人注意到什么」
+    # 只能是凭空编的。这条跟素材类型无关，换任何视频都成立。
+    # scene_brief 看不出东西时给的是「（画面信息不足）」这类占位串，不是事实——
+    # 直接拿它去问，等于让模型对着「信息不足」编一句。
+    if not facts or facts.startswith("（"):
+        print("  [warn] 画面没读出可写的事实，不设视角，按主题直接写", flush=True)
         return ""
-    txt = txt.strip().strip("。！？")
-    # 太短/太长都不当视角用；带两个顿号基本又在罗列画面，不如不给
-    if not 4 <= len(txt) <= 40 or txt.count("、") >= 2:
-        print(f"  [warn] 这句视角不像人话（{txt[:24]}），直接写稿", flush=True)
-        return ""
-    print(f"  这一条只讲一件事：{txt}", flush=True)
-    return txt
+    for tpl in (ANGLE_PROMPT, ANGLE_PROMPT_BARE):
+        try:
+            txt = _clean(llm.chat(cfg, [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": tpl.format(
+                    topic=topic.strip(), facts=facts, duration=duration, n=20)}]))
+        except Exception as e:  # noqa: BLE001 - 失败就退回直接写
+            print(f"  [warn] 没定出这条想讲什么（{type(e).__name__}），直接写稿", flush=True)
+            return ""
+        txt = txt.strip().strip("。！？")
+        # 太短/太长都不当视角用；带两个顿号基本又在罗列画面，不如不给
+        if not 4 <= len(txt) <= 40 or txt.count("、") >= 2:
+            print(f"  [warn] 这句视角不像人话（{txt[:24]}），直接写稿", flush=True)
+            return ""
+        leak = angle_leaks(txt)
+        if not leak:
+            print(f"  这一条只讲一件事：{txt}", flush=True)
+            return txt
+        print(f"  [warn] 这句视角{leak}（{txt[:24]}），换一版不含示范的重定", flush=True)
+    print("  [warn] 两次都在抄示范，这次不设视角，按画面事实直接写", flush=True)
+    return ""
 
 
 def block_prompt(topic: str, duration: float, n: int, k: int,
-                 block: dict, prev: str = "") -> str:
-    """一段稿的提示词。所有调用点都走这里，改一处就够。"""
+                 block: dict, prev: str = "", want: str = "") -> str:
+    """一段稿的提示词。所有调用点都走这里，改一处就够。
+
+    want 是用户写在主题框里的要求原话（「旁白要符合主题」）。原样给它、但明写
+    不要念出来：9B 分不清「这是给我的指令」和「这是要写的内容」，不写死这句，
+    稿子里会出现「要符合主题」这种把要求当台词念出来的句子。
+    """
     angle = f"这一条只讲这一点（别扩展、别换）：{block['angle']}\n" if block.get("angle") else ""
     return BLOCK_PROMPT.format(
         topic=topic.strip(), duration=duration, n=n, k=k,
+        want=(f"用户另外交代的（照做；这句话本身不要念进旁白）：{want.strip()}\n" if want.strip() else ""),
         a=block["from"], b=block["to"],
         what=block.get("what") or "（这段看不出具体在做什么，按主题写，别编画面细节）",
         prev=prev, angles=block["angles"], lo=block["lo"], hi=block["hi"],
@@ -796,7 +929,7 @@ def plan_blocks(scene: dict | None, duration: float) -> list[dict]:
 
 
 def _polish_block(cfg: dict, text: str, topic: str, scene: dict | None, block: dict,
-                  single: bool = False) -> str:
+                  single: bool = False, want: str = "") -> str:
     """一段稿的三道收尾：按**这个镜头**的画面核一次 → 断句 → 压到这一段的字数。
 
     核对只拿这一段的画面比：整条片子的「正在发生」里有厨师，但灶台特写那个镜头
@@ -823,7 +956,7 @@ def _polish_block(cfg: dict, text: str, topic: str, scene: dict | None, block: d
                "要么写成了画面里没有的东西，要么跟主题对不上，要么在照单念画面。")
         again = _clean(llm.chat(cfg, [
             {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": block_prompt(topic, span, 1, 1, block)},
+            {"role": "user", "content": block_prompt(topic, span, 1, 1, block, want=want)},
             {"role": "assistant", "content": text},
             {"role": "user", "content": (
                 fix + "去掉这些说法，其余照原样写，别去声明「没有什么」。"
@@ -841,7 +974,7 @@ def _polish_block(cfg: dict, text: str, topic: str, scene: dict | None, block: d
             print(f"  稿子在念画面：「{''.join(hits)}」——改成一句人话", flush=True)
             again = _clean(llm.chat(cfg, [
                 {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": block_prompt(topic, span, 1, 1, block)},
+                {"role": "user", "content": block_prompt(topic, span, 1, 1, block, want=want)},
                 {"role": "assistant", "content": text},
                 {"role": "user", "content": (
                     f"这几句是在把画面念一遍：「{''.join(hits)}」。"
@@ -864,7 +997,7 @@ def _polish_block(cfg: dict, text: str, topic: str, scene: dict | None, block: d
 
 
 def write_script(cfg: dict, topic: str, duration: float,
-                 scene: dict | None = None) -> tuple[str, list[int]]:
+                 scene: dict | None = None, want: str = "") -> tuple[str, list[int]]:
     """按镜头逐段写，返回 (整段文案, 每个镜头几句)。
 
     为什么按镜头分开写：把整条片子的画面表一次喂给 9B，它还是会在第 3 秒写
@@ -885,11 +1018,11 @@ def write_script(cfg: dict, topic: str, duration: float,
     for k, b in enumerate(blocks, 1):
         text = _clean(llm.chat(cfg, [
             {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": block_prompt(topic, duration, len(blocks), k, b, prev)}]))
+            {"role": "user", "content": block_prompt(topic, duration, len(blocks), k, b, prev, want)}]))
         if len(text) < 4:
             print(f"  [warn] 第 {k} 个镜头一句都没写出来，这段不配旁白", flush=True)
             continue
-        text = _polish_block(cfg, text, topic, scene, b, single=single)
+        text = _polish_block(cfg, text, topic, scene, b, single=single, want=want)
         texts.append(text)
         counts.append(len([s for s in split_sentences(text) if s.strip()]))
         # 只给尾巴 24 字时，模型换个说法又把同样的角度讲一遍（实测第二个镜头直接复刻
@@ -910,8 +1043,8 @@ def _probe_duration(cfg: dict, path: Path) -> float:
         raise SystemExit(f"读不出旁白时长：{path}")
 
 
-def synth(cfg: dict, text: str, out_mp3: Path, voice: str = DEFAULT_VOICE,
-          rate: str = "+0%") -> tuple[float, list[dict]]:
+def synth_edge(cfg: dict, text: str, out_mp3: Path, voice: str = DEFAULT_VOICE,
+               rate: str = "+0%") -> tuple[float, list[dict]]:
     """整段合成一条 mp3，返回 (时长, 词级时间戳)。
 
     只合成「整段」，不再一句一次请求：分开合成等于把一句话的语调掐成 N 截，
@@ -947,6 +1080,264 @@ def synth(cfg: dict, text: str, out_mp3: Path, voice: str = DEFAULT_VOICE,
         raise SystemExit("edge-tts 没有返回词边界，无法给旁白配字幕")
     out_mp3.write_bytes(data)
     return _probe_duration(cfg, out_mp3), words
+
+
+# ---- 本机语音：edge-tts 用不了时的兜底（不联网） -------------------------------
+#
+# 做法参考 D:\XLIClaw（SAPI 落文件），但没用它那层 pyttsx3：实测同一个 engine
+# 连续第二次 save_to_file 会挂死（第一句正常，第二句把进程拖死）。改成每句新开
+# 一个 SAPI 文件流，稳，而且顺手拿到每句的真实时长。
+#
+# 代价要说清：SAPI 的 WordBoundary 只发给音频设备，落文件时一个都不发（实测异步
+# 落盘连结束状态都不翻）。所以**没有词级时间戳**，只能摊：
+#   句界 = 这句 wav 的实测时长（准）
+#   小句 = 句内的停顿（SAPI 在逗号上停得很长，实测 0.45s），停顿段数跟小句数对上就一段一句
+#   字   = 段内按字数摊（汉字 1，英文词按 0.6 字宽）
+# 句与句之间不另插静音：SAPI 每句自带约 0.8s 收尾静音，正好给 slice_spans 下刀。
+
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z]+|\d+(?:\.\d+)?")
+
+
+def _forced() -> str:
+    """固定用哪个引擎（LOCAL_CUT_TTS=edge|local）：断网自测、或就想用本机声音时用。"""
+    return (os.environ.get("LOCAL_CUT_TTS") or "").strip().lower()
+
+
+def _comtypes():
+    """拿 comtypes（SAPI 靠它调）；没装返回 None，别让 import 失败拖垮整条作业。"""
+    try:
+        import comtypes
+        import comtypes.client  # noqa: F401 - 让 client 子模块可用
+    except ImportError:
+        return None
+    return comtypes
+
+
+def _sapi_voices() -> list[str]:
+    """本机 SAPI 的音色描述；拿不到（没 SAPI / COM 起不来）给空表。"""
+    ct = _comtypes()
+    if not ct:
+        return []
+    names: list[str] = []
+    ct.CoInitialize()
+    try:
+        sp = ct.client.CreateObject("SAPI.SpVoice")
+        voices = sp.GetVoices()
+        names = [voices.Item(i).GetDescription() for i in range(voices.Count)]
+        voices = sp = None
+    except Exception:  # noqa: BLE001 - 没有 SAPI / COM 初始化失败都归到这里
+        names = []
+    finally:
+        ct.CoUninitialize()
+    return names
+
+
+def local_ready() -> tuple[bool, str]:
+    """本机语音能不能念中文：返回 (能不能, 音色名或原因)。"""
+    if not _comtypes():
+        return False, "没装 comtypes（本机语音要用它调 SAPI）"
+    names = _sapi_voices()
+    if not names:
+        return False, "本机没有可用的 SAPI 音色"
+    zh = [n for n in names if "Chinese" in n or "中文" in n]
+    if not zh:
+        return False, ("本机只有英文音色，念不了中文"
+                       "（设置 → 时间和语言 → 语音 → 添加中文语音）")
+    return True, zh[0]
+
+
+def _tokens(text: str) -> list[str]:
+    """按「一个汉字 / 一个英文词 / 一个数」切：字幕和摊时间都用这个粒度。"""
+    return _TOKEN_RE.findall(text)
+
+
+def _weight(tok: str) -> float:
+    """这个 token 念出来占多久：汉字算 1，英文/数字按 0.6 个字宽（最短也占 1）。"""
+    return 1.0 if "\u4e00" <= tok[0] <= "\u9fff" else max(1.0, 0.6 * len(tok))
+
+
+def _clauses(sentence: str) -> list[list[str]]:
+    """按逗号/顿号/冒号切小句：SAPI 在这些标点上会停一下，摊字要按它分段。"""
+    out: list[list[str]] = []
+    for part in re.split(r"[，,、：:]", sentence):
+        toks = _tokens(part)
+        if toks:
+            out.append(toks)
+    return out
+
+
+def _speech_spans(cfg: dict, wav: Path, total: float) -> list[tuple[float, float]]:
+    """这句音频里真正在说话的那几段（掐掉首尾静音和词间停顿）。"""
+    sil = [(a, b) for a, b in silence_spans(cfg, wav, dur=0.06) if b - a >= 0.06]
+    spans: list[tuple[float, float]] = []
+    at = 0.0
+    for a, b in sil:
+        if a - at >= 0.06:
+            spans.append((at, a))
+        at = max(at, b)
+    if total - at >= 0.06:
+        spans.append((at, total))
+    return [(round(a, 3), round(b, 3)) for a, b in spans] or [(0.0, round(total, 3))]
+
+
+def _spread_across(tokens: list[str], spans: list[tuple[float, float]]) -> list[dict]:
+    """把一串 token 顺着「说话时间」摊开：停顿段跳过，字不落进静音里。"""
+    span_len = sum(b - a for a, b in spans)
+    total_w = sum(_weight(t) for t in tokens) or 1.0
+
+    def at(frac: float) -> float:
+        t = frac * span_len
+        for a, b in spans:
+            if t <= b - a:
+                return a + t
+            t -= b - a
+        return spans[-1][1]
+
+    out: list[dict] = []
+    cum = 0.0
+    for tok in tokens:
+        w = _weight(tok)
+        out.append({"text": tok,
+                    "start": round(at(cum / total_w), 3),
+                    "end": round(at((cum + w) / total_w), 3)})
+        cum += w
+    return out
+
+
+def _place(sentence: str, spans: list[tuple[float, float]]) -> list[dict]:
+    """这句的时间戳：小句数跟停顿段数对上就一段一句，对不上就整句顺着说话时间摊。
+
+    对上时才分段：SAPI 在逗号上停 0.45s（实测），不按停顿分的话，逗号后面的
+    字会整体早半个拍子——字幕看着就是「话还没到，字先出来了」。
+    """
+    clauses = _clauses(sentence)
+    if len(clauses) > 1 and len(clauses) == len(spans):
+        out: list[dict] = []
+        for toks, (a, b) in zip(clauses, spans):
+            out += _spread_across(toks, [(a, b)])
+        return out
+    return _spread_across([t for c in clauses for t in c], spans)
+
+
+def _sapi_write(ct, sp, text: str, wav: Path) -> None:
+    """一句念成一个 wav。每句新开流（同一 engine 连写第二个文件会挂死，实测）。"""
+    stream = ct.client.CreateObject("SAPI.SpFileStream")
+    stream.Open(str(wav), 3)      # SSFMCreateForWrite
+    try:
+        sp.AudioOutputStream = stream
+        sp.Speak(text)            # 同步；异步写文件流永远不结束（实测）
+    finally:
+        try:
+            stream.Close()
+        except Exception:         # noqa: BLE001 - 已经关过就算了
+            pass
+
+
+def _concat(cfg: dict, wavs: list[Path], out_mp3: Path, tempo: float = 1.0) -> None:
+    """逐句 wav 拼成一条 mp3，顺手按 rate 的倍率变速（atempo，比 SAPI 的整数档准）。"""
+    args: list[str] = []
+    for w in wavs:
+        args += ["-i", str(w)]
+    chain = "".join(f"[{i}:a]" for i in range(len(wavs)))
+    filt = f"{chain}concat=n={len(wavs)}:v=0:a=1"
+    if abs(tempo - 1.0) > 1e-3:
+        filt += f",atempo={tempo:.4f}"
+    filt += "[a]"
+    r = subprocess.run([cfg["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", *args,
+                        "-filter_complex", filt, "-map", "[a]",
+                        "-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not out_mp3.exists():
+        raise SystemExit(f"拼接本机语音失败：{(r.stderr or '')[-600:]}")
+
+
+def synth_local(cfg: dict, text: str, out_mp3: Path,
+                rate: str = "+0%") -> tuple[float, list[dict]]:
+    """本机语音念一遍：逐句落盘量时长 → 拼成一条 → 时间戳按句/小句/字摊。"""
+    global LOCAL_VOICE
+    ct = _comtypes()
+    if not ct:
+        raise SystemExit("没装 comtypes：本机语音要用它调 SAPI（pip install comtypes）")
+    ok, why = local_ready()
+    if not ok:
+        raise SystemExit(f"本机语音念不了：{why}")
+
+    sentences = [s for s in split_sentences(text) if _tokens(s)]
+    if not sentences:
+        raise SystemExit("这段稿子没有能念出来的字")
+    try:
+        pct = int(str(rate).strip().rstrip("%") or 0)
+    except ValueError:
+        pct = 0
+    tempo = 1 + pct / 100
+
+    words: list[dict] = []
+    ct.CoInitialize()
+    try:
+        with tempfile.TemporaryDirectory(prefix="vu_local_tts_") as tmp:
+            sp = ct.client.CreateObject("SAPI.SpVoice")
+            voices = sp.GetVoices()
+            zh = [voices.Item(i) for i in range(voices.Count)
+                  if "Chinese" in voices.Item(i).GetDescription()
+                  or "中文" in voices.Item(i).GetDescription()]
+            if not zh:
+                raise SystemExit("本机语音里没有中文音色")
+            token = zh[0]
+            sp.Voice = token
+            LOCAL_VOICE = token.GetDescription()
+            wavs: list[Path] = []
+            at = 0.0
+            for i, sent in enumerate(sentences):
+                wav = Path(tmp) / f"s{i:03d}.wav"
+                _sapi_write(ct, sp, sent, wav)
+                total = _probe_duration(cfg, wav)
+                for w in _place(sent, _speech_spans(cfg, wav, total)):
+                    words.append({"text": w["text"],
+                                  "start": round(at + w["start"], 3),
+                                  "end": round(at + w["end"], 3)})
+                wavs.append(wav)
+                at += total
+            token = voices = sp = None
+            _concat(cfg, wavs, out_mp3, tempo)
+    finally:
+        ct.CoUninitialize()
+    if not words:
+        raise SystemExit("本机语音一句都没念出来")
+    # 变速后时长按同倍率缩：先摊在「原速时间轴」上再整体除，切点才对得上音频
+    if abs(tempo - 1.0) > 1e-3:
+        words = [{"text": w["text"], "start": round(w["start"] / tempo, 3),
+                  "end": round(w["end"] / tempo, 3)} for w in words]
+    return _probe_duration(cfg, out_mp3), words
+
+
+def synth(cfg: dict, text: str, out_mp3: Path, voice: str = DEFAULT_VOICE,
+          rate: str = "+0%") -> tuple[float, list[dict]]:
+    """合成旁白：先 edge-tts，用不了就换本机语音——没网也能把话说上。
+
+    换引擎只换这一次：一条作业一旦用了本机语音，后面再合成也用它。不然同一条稿子
+    两遍念出来时长差一截，build_voiceover 按换档重合成的那一遍会跟第一遍对不上。
+    """
+    global BACKEND
+    forced = _forced()
+    if BACKEND == "local" or forced == "local":
+        BACKEND = "local"
+        return synth_local(cfg, text, out_mp3, rate)
+    try:
+        dur, words = synth_edge(cfg, text, out_mp3, voice, rate)
+    except SystemExit as e:
+        if forced == "edge":
+            raise
+        ok, why = local_ready()
+        if not ok:
+            raise SystemExit(f"{e}；本机语音也用不了（{why}）")
+        print(f"  edge-tts 用不了（{e}）→ 改用本机语音：{why}", flush=True)
+        degrade.note("tts.local_voice",
+                     f"edge-tts 用不了（{e}），这条旁白改用本机语音（{why}）："
+                     "不联网也能念完；时间戳按句锚定、句内按停顿摊，字幕可能差半拍")
+        BACKEND = "local"
+        return synth_local(cfg, text, out_mp3, rate)
+    BACKEND = "edge"
+    return dur, words
 
 
 def attach_punct(text: str, words: list[dict]) -> list[dict]:
@@ -1367,6 +1758,8 @@ def main() -> None:
     ap.add_argument("--duration", type=float, required=True, help="成片时长（秒）")
     ap.add_argument("--topic", default="")
     ap.add_argument("--text", default="", help="直接给稿，跳过模型写稿")
+    ap.add_argument("--want", default="",
+                    help="主题框里写的要求原话（「旁白要符合主题」），写稿时照做")
     ap.add_argument("--source", type=Path, default=None,
                     help="成片要用的画面来源（抽帧看内容用）。不给就只按主题写稿")
     ap.add_argument("--voice", default=DEFAULT_VOICE)
@@ -1393,7 +1786,7 @@ def main() -> None:
             scene = read_scene(cfg, args.source.resolve(), edit, args.topic, cuts)
         else:
             print("（没给 --source，看不到画面，只按主题写稿）", flush=True)
-        text, counts = write_script(cfg, args.topic, args.duration, scene)
+        text, counts = write_script(cfg, args.topic, args.duration, scene, args.want)
     (edit / "voiceover.txt").write_text(text + "\n", encoding="utf-8")
     print(f"旁白稿（{len(text)} 字）：{text}", flush=True)
 
@@ -1458,24 +1851,32 @@ def main() -> None:
     else:
         print(f"旁白 {duration:.2f}s / 可用 {room:.2f}s（{pace}）", flush=True)
     if duration < room - 1.2:
-        # 稿子太短/句子太少：停顿已经到上限还是铺不满，尾巴会空一截
+        # 稿子太短/句子太少：停顿已经到上限还是铺不满，尾巴会空一截。
+        # 这里**不按 4 字/秒折算字数**：中英混排的稿子字数跟时长不成比例（实测 136 字
+        # 念 20.3s = 6.7 字每秒，一半是英文词和箭头），按 4 字/秒算会让人加一堆字还不够。
+        # 按这条自己的净语速折，并且先把「默认会收画面」说清楚——很多人以为是自己写少了。
+        per = len(text) / max(speech, 0.1)
         degrade.note("tts.voice_short",
-                     f"旁白只有 {duration:.1f}s，片子 {args.duration:.1f}s，"
-                     f"最后 {room - duration:.1f}s 没有旁白（稿子偏短或句子太少）")
+                     f"旁白 {duration:.1f}s，画面 {args.duration:.1f}s，还差 {room - duration:.1f}s："
+                     f"按这条的语速（{per:.1f} 字/秒）大约再写 {round((room - duration) * per)} 字"
+                     f"能填满；不加就把画面收在 {duration + 0.6:.1f}s")
     if rate == f"{RATE_MIN:+d}%":
         # 语速压到下限还是这个长度：说明稿子比画面短，在靠「拖慢」填时间。
         # 拖慢是「不顺畅」的另一半——句子被拖长了，句间还得再停，听感就是念稿。
         degrade.note("tts.rate_floor",
                      f"稿子偏短，语速已放慢到 {rate} 才填画面，听着会有点拖"
                      + ("（自动补写一轮仍不够）" if retried else "")
-                     + "；在 voiceover.txt 里多写 8~10 字就能回到原速")
+                     + "；再写几句就能回原速")
     if speed > 1.08:
         # 加速超过 8% 会发紧（atempo 是相位声码器）：宁可删稿，也别一直压音频
         degrade.note("tts.atempo_heavy",
                      f"旁白比画面长，渲染要加速 {speed:.2f}× 才塞得下；"
                      "加速超过 8% 听感会发紧，优先删稿（每句删几个字）")
 
-    data = {"text": text, "voice": args.voice, "duration": round(duration, 3),
+    if BACKEND == "local":
+        print(f"  引擎：本机语音（{LOCAL_VOICE}），不联网", flush=True)
+    data = {"text": text, "voice": LOCAL_VOICE or args.voice,
+            "engine": BACKEND or "edge", "duration": round(duration, 3),
             "room": round(room, 3), "speed": round(speed, 4),
             "rate": rate, "sentences": len(sentences),
             "gaps": [round(g, 3) for g in gaps], "cuts": cuts,

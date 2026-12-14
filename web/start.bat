@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title video-use
+title LOCAL CUT
 
 rem ASCII only on purpose -- same rule as deploy\deploy.bat.
 rem cmd parses a batch file with the code page active *line by line*; a UTF-8

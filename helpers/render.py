@@ -519,6 +519,14 @@ def voice_cues(vo: dict, delay: float, duration: float) -> list[dict]:
     return out
 
 
+def _silence(cfg: dict, duration: float, out: Path, work: Path) -> Path:
+    """落一条等长静音轨。原声、旁白、配乐都没有时用它顶上。"""
+    _run([cfg["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+          "-t", f"{duration:.3f}", "-c:a", "pcm_f32le", out.name], cwd=work)
+    return out
+
+
 def build_voice(cfg: dict, joined: Path, work: Path, duration: float,
                 voice: str | None, voice_speed: float = 1.0,
                 mute_source: bool = False) -> Path:
@@ -533,14 +541,18 @@ def build_voice(cfg: dict, joined: Path, work: Path, duration: float,
     """
     out = work / "voice.wav"
     if mute_source and not voice:
-        _run([cfg["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
-              "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-              "-t", f"{duration:.3f}", "-c:a", "pcm_f32le", out.name], cwd=work)
-        return out
+        return _silence(cfg, duration, out, work)
     if not voice:
-        _run([cfg["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
-              "-i", joined.name, "-vn", "-t", f"{duration:.3f}",
-              "-c:a", "pcm_f32le", out.name], cwd=work)
+        try:
+            _run([cfg["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+                  "-i", joined.name, "-vn", "-t", f"{duration:.3f}",
+                  "-c:a", "pcm_f32le", out.name], cwd=work)
+        except SystemExit:
+            # 素材本来就没有音轨（录屏、无声相机）：`-vn` 抄一条没有音轨的画面会得到
+            # 0 字节的 wav，ffmpeg 报「Output file does not contain any stream」。
+            # 这种情况落一条等长静音顶上——剪得再好也不该因为「本来就没声音」出不了片。
+            print("  原片没有音轨，这一版用等长静音轨（成片不会有声音）", flush=True)
+            return _silence(cfg, duration, out, work)
         return out
 
     delay = float(cfg["tts"]["delay"])
@@ -668,6 +680,36 @@ def measure(cfg: dict, wav: Path, work: Path) -> dict | None:
     return data
 
 
+def _in_ranges(t: float, ranges: list[tuple[float, float]]) -> bool:
+    return any(a <= t <= b for a, b in ranges)
+
+
+def _clip_subs_off(edl: dict, segments: list[dict]) -> list[tuple[float, float]]:
+    """「原片自带字幕」的那几段，落在**成片时间线**上的区间。
+
+    edl.clips 里的 start/end 是素材时间（拼接后那条），成片是被剪过的，
+    所以要先按 segments 把素材时间映射到成片时间：某段素材 0–40s 被剪成
+    成片的 0–25s，它上面的「别盖字幕」区间也要一起挪。
+
+    不剪片（一条 segment 覆盖全片）时这就是恒等映射——最常见的那条路。
+    """
+    clips = edl.get("clips") or []
+    src_off = [(float(c.get("start") or 0), float(c.get("end") or 0))
+               for c in clips if isinstance(c, dict) and c.get("keep_subs") is False]
+    if not src_off:
+        return []
+    out: list[tuple[float, float]] = []
+    at = 0.0
+    for s in segments:
+        s0, s1 = float(s["start"]), float(s["end"])
+        for a, b in src_off:
+            lo, hi = max(a, s0), min(b, s1)
+            if hi - lo > 0.05:
+                out.append((at + (lo - s0), at + (hi - s0)))
+        at += s1 - s0
+    return out
+
+
 def render(cfg: dict, edl: dict, transcript: dict, out_path: Path,
            music: str | None = None, with_subs: bool = True,
            margin_ratio: float | None = None, dry_run: bool = False,
@@ -742,6 +784,14 @@ def render(cfg: dict, edl: dict, transcript: dict, out_path: Path,
                                        gap_break=cfg["subtitle"]["gap_break"],
                                        max_cue=cfg["subtitle"]["max_cue_seconds"],
                                        max_lines=cfg["subtitle"]["max_lines"])
+        # P28：哪几段「原片自带字幕」，我们的字幕就别盖上去（两套字会叠成一团）
+        off = _clip_subs_off(edl, segments)
+        if off:
+            keep = [c for c in cues if not _in_ranges((c["start"] + c["end"]) / 2, off)]
+            if len(keep) != len(cues):
+                print(f"避开原片自带字幕的 {len(off)} 段：少烧 {len(cues) - len(keep)} 条字幕"
+                      "（这些时间段的字幕表里也不列）")
+            cues = keep
 
     if dry_run:
         print(f"[dry-run] {len(segments)} 段 / 成片 {duration:.2f}s")

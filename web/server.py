@@ -1,4 +1,4 @@
-"""video-use 剪辑台：本机 Web 界面。
+"""LOCAL CUT 剪辑台：本机 Web 界面。
 
     python web/server.py            # 默认 127.0.0.1:8765，自动开浏览器
     python web/server.py --port 9000 --no-open
@@ -268,8 +268,24 @@ def _wait_child_ready(port: int, pid: int, limit: float = 10.0) -> bool:
     return False
 
 
+def _disposition(name: str, dl: str = "", attach: bool = False) -> str:
+    """文件下发的 Content-Disposition 值。
+
+    文件名不能原样塞进头里：http.server 按 latin-1 编头，中文一进来就抛错，
+    而这时候头已经发出去了——浏览器看到的是「200 + 内容只收到一半」。
+    所以按 RFC 5987 用 filename* 的 UTF-8 百分号编码。
+
+    `dl` 是给人看的名字（按主题起的），没给就用盘上的文件名。
+    `attach` 只在「点了下载」（前端带 ?dl=）时为真——但**名字一直用 dl**：
+    浏览器右键另存、播放器自带的下载、以及改动前就开着没刷新的旧页面，
+    这三条路都不看前端 <a download>，只认这个头。名字写对了，哪条路都不落成 final.mp4。
+    """
+    return (f"{'attachment' if attach else 'inline'}; "
+            f"filename*=UTF-8''{quote(dl or name)}")
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "video-use/1.0"
+    server_version = "local-cut/1.0"
 
     def log_message(self, fmt: str, *a) -> None:   # 静音默认逐请求日志
         pass
@@ -332,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
         msg = "<p class=bad>访问码不对</p>" if wrong else ""
         html = f"""<!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>访问码 · video-use 剪辑台</title>
+<title>访问码 · LOCAL CUT 剪辑台</title>
 <style>
  body{{margin:0;height:100vh;display:grid;place-items:center;background:#0d1016;color:#e6ebf2;
       font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif}}
@@ -437,9 +453,12 @@ class Handler(BaseHTTPRequestHandler):
                     since = None                      # 坏参数当全量处理，不因此报错
                 return self._json(job.snapshot(since=since))
             # 允许带子目录（P12 的切片产物在 slices/ 下）；越界由 _serve_file 兜住
+            # dl= 是下载时想让浏览器存的名字。光靠前端 <a download> 不管用：
+            # 响应头里的 filename 优先级更高，成片一律被存成 final.mp4。
             m = re.fullmatch(r"/api/jobs/([\w-]+)/file/(.+)", path)
             if m:
-                return self._serve_file(m.group(1), unquote(m.group(2)))
+                dl = (qs.get("dl") or [""])[0]
+                return self._serve_file(m.group(1), unquote(m.group(2)), dl)
             m = re.fullmatch(r"/api/jobs/([\w-]+)/transcript", path)
             if m:
                 return self._api_transcript(m.group(1))
@@ -651,6 +670,30 @@ class Handler(BaseHTTPRequestHandler):
         if music and not Path(music).exists():
             return self._err(f"配乐不存在：{music}")
 
+        # P28：每条素材单独的「保留原声 / 保留原字幕 / 一句话备注」。
+        # 两个开关是三态：true / false / 省略(null=跟全局)。这里只做形状校验，
+        # 不替用户补默认值——补了就和「全局开关」打架，谁说了算会变成谜。
+        clips: list[dict] = []
+        raw_clips = data.get("clips")
+        if raw_clips not in (None, []):
+            if not isinstance(raw_clips, list):
+                return self._err("clips 要写成数组：[{path, keep_audio, keep_subs, note}]")
+            known = {pipeline.clip_key(v) for v in videos}
+            for c in raw_clips:
+                if not isinstance(c, dict):
+                    return self._err("clips 里每一项要是对象")
+                cp = str(c.get("path") or "").strip()
+                if not cp:
+                    return self._err("clips 里有一项没写 path")
+                if pipeline.clip_key(cp) not in known:
+                    return self._err(f"clips 里的素材不在 videos 里：{Path(cp).name}")
+                clips.append({
+                    "path": cp,
+                    "keep_audio": c.get("keep_audio") if isinstance(c.get("keep_audio"), bool) else None,
+                    "keep_subs": c.get("keep_subs") if isinstance(c.get("keep_subs"), bool) else None,
+                    "note": str(c.get("note") or "").strip()[:200],
+                })
+
         # 画幅（P11）：不传就是原样，与改造前的出片完全一致
         ratio = (data.get("ratio") or "").strip()
         if ratio and ratio not in pipeline.canvas.RATIOS:
@@ -673,6 +716,9 @@ class Handler(BaseHTTPRequestHandler):
         mode = (data.get("mode") or "").strip()
         if mode not in ("", "slice"):
             return self._err(f"不支持的模式：{mode}")
+        if mode == "slice" and bool(data.get("no_cut")):
+            # 两条路正好相反：切片是从长片里挑高光，不剪片是整条都留。静默取一条会让人以为没生效。
+            return self._err("切片是「从长片里挑高光」，和「不剪片」只能选一个")
         s_opts: dict = {}
         if mode == "slice":
             if len(videos) > 1:
@@ -701,6 +747,11 @@ class Handler(BaseHTTPRequestHandler):
             voiceover=bool(data.get("voiceover", True)),
             cover=bool(data.get("cover", True)),
             mute_source=bool(data.get("mute_source", False)),
+            # P27：不剪片（只拼接）/ 只用本机离线能力。两个都是这一单的选择，
+            # 不写回 config.json；写入体里的 true/false 直接信，不做字符串猜测。
+            no_cut=bool(data.get("no_cut", False)),
+            offline=bool(data.get("offline", False)),
+            clips=clips,
             cover_title=(data.get("cover_title") or "").strip(),
             script=(data.get("script") or "").strip(),
             ratio=ratio,
@@ -1104,6 +1155,11 @@ class Handler(BaseHTTPRequestHandler):
             voiceover=False,                 # 重渲不重配旁白：声音已经在工程里
             cover=bool(opts.get("cover", True)),
             mute_source=bool(opts.get("mute_source", False)),
+            no_cut=bool(opts.get("no_cut", False)),
+            offline=bool(opts.get("offline", False)),
+            # 逐条设置从 render_opts 读回来：重渲不再按段避让字幕（时间线是人改过的），
+            # 但页面和日志要知道这几段当初是怎么设的
+            clips=list(opts.get("clips") or []),
             cover_title=str(opts.get("cover_title") or ""),
             rerender=True,
         )
@@ -1411,7 +1467,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"lines": lines[:400], "chars": chars, "language": lang,
                     "files": len(files)})
 
-    def _serve_file(self, job_id: str, name: str) -> None:
+    def _serve_file(self, job_id: str, name: str, dl: str = "") -> None:
         job = REG.get(job_id)
         if not job or not job.edit_dir:
             return self._err("作业不存在", 404)
@@ -1420,9 +1476,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._err("越界访问", 403)
         if not target.exists():
             return self._err("文件不存在", 404)
-        self._stream_file(target)
+        # 没带 ?dl=（旧页面 / 播放器自带下载 / 右键另存）也要用主题名：
+        # 这单的产物清单里本来就存着「文件名 → 下载名」，直接拿来用。
+        attach = bool(dl)
+        if not dl:
+            dl = next((o.get("dl") or "" for o in (job.outputs or [])
+                       if o.get("name") == name), "")
+        self._stream_file(target, dl, attach=attach)
 
-    def _stream_file(self, target: Path) -> None:
+    def _stream_file(self, target: Path, dl: str = "", attach: bool = False) -> None:
         size = target.stat().st_size
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if target.suffix.lower() == ".srt":
@@ -1444,6 +1506,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Content-Length", str(len(data)))
+            # 206 也要给名字：有的浏览器下载大文件会先发一个 bytes=0- 的 Range，
+            # 这条分支不给头的话，文件名又退回 URL 末段的 final.mp4。
+            self.send_header("Content-Disposition", _disposition(target.name, dl, attach))
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -1455,11 +1520,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(size))
-        # 文件名不能原样塞进头里：http.server 按 latin-1 编头，中文一进来就抛错，
-        # 而这时候头已经发出去了——浏览器看到的是「200 + 内容只收到一半」。
-        # 手机上传的文件名都是中文，所以按 RFC 5987 用 filename* 的 UTF-8 百分号编码。
-        self.send_header("Content-Disposition",
-                         f"inline; filename*=UTF-8''{quote(target.name)}")
+        # 带 dl= 就是「点了下载」：写 attachment 并照它命名，浏览器不会再退回 final.mp4。
+        self.send_header("Content-Disposition", _disposition(target.name, dl, attach))
         self.end_headers()
         try:
             with target.open("rb") as f:
@@ -1506,7 +1568,7 @@ def align_console_encoding() -> None:
 def main() -> None:
     global TOKEN
     align_console_encoding()
-    ap = argparse.ArgumentParser(description="video-use 剪辑台")
+    ap = argparse.ArgumentParser(description="LOCAL CUT 剪辑台")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="0.0.0.0",
                     help="绑定地址，默认 0.0.0.0 让同 WiFi 的手机也能打开；"

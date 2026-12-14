@@ -136,7 +136,6 @@ winget install Microsoft.VCRedist.2015+.x64
 └─ .python                           记录用哪个解释器，run.ps1 靠它
 
 C:\Users\<你>\.workbuddy\skills\LOCAL CUT\
-├─ SKILL.md                          技能说明（给 WorkBuddy 看）
 ├─ config.json                       部署时按本机实际路径生成
 ├─ config.example.json               配置模板（带字段说明，手改时照它抄）
 ├─ requirements.txt                  Python 依赖

@@ -323,6 +323,76 @@ def ensure_edl(edit: Path) -> dict | None:
     return edl
 
 
+def fit_edl(edit: Path, seconds: float) -> dict | None:
+    """从尾巴往前把时间线收到 `seconds` 秒：旁白说完了就收画面。
+
+    为什么要有这一步：手写稿常常比画面短（这次 136 字 / 23.4s 配 40.8s 画面），
+    后半截没有声音、画面也不动，看着像卡住。配音是主线、画面是配的，所以默认让画面
+    跟着声音结束，而不是反过来把配音拖长（语速拖到 -12% 已经是听感下限）。
+
+    只在「plan 直接产出、没进过编辑器」的作业上做：`project.json` 存在说明人已经
+    剪过这条时间线，动它就是拿机器的手改人的东西。返回 {"was","now","cut"}；
+    没动（已经够短 / 被编辑过 / 没 edl）返回 None。
+    """
+    edit = Path(edit)
+    if project_path(edit).exists():
+        return None
+    edl = _read_json(edl_path(edit))
+    if not edl:
+        return None
+    segs = edl.get("segments")
+    if not isinstance(segs, list) or not segs:
+        return None
+    try:
+        total = sum(float(s["end"]) - float(s["start"]) for s in segs)
+    except (KeyError, TypeError, ValueError):
+        return None
+    # 用户点名「这段别剪」（用户在主题里写了「保留前面10秒」）时，收画面不能把它切掉：
+    # 尾部窗口在最后面，从尾巴往前收必然先砍到它，那就干脆不收；
+    # 只保了开头，就把底线抬到那个点，收得再短也不碰前 10 秒。
+    keep: list[tuple[float, float]] = []
+    raw_keep = edl.get("keep")
+    if isinstance(raw_keep, list):
+        for k in raw_keep:
+            try:
+                keep.append((float(k["start"]), float(k["end"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    if any(a > 1e-3 for a, _ in keep):
+        return None
+    if keep:
+        seconds = max(float(seconds), max(b for _, b in keep))
+    if seconds <= 0 or seconds >= total - 0.5:
+        return None
+
+    kept: list[dict] = []
+    left = float(seconds)
+    for s in segs:
+        if left <= 0:
+            break
+        a, b = float(s["start"]), float(s["end"])
+        take = min(b - a, left)
+        left -= take
+        # 砍出来不足 0.25s 的段等于没有画面，直接不要（宁可短一点）
+        if take >= 0.25:
+            kept.append({"start": round(a, 3), "end": round(a + take, 3)})
+    if not kept:
+        return None
+
+    was = round(total, 3)
+    now = round(sum(k["end"] - k["start"] for k in kept), 3)
+    edl["segments"] = kept
+    # 记下来龙去脉：以后看 edl 就知道这条被收过，以及原来多长
+    edl["fitted_to_voice"] = {"was": was, "now": now}
+    mute = edl.get("mute")
+    if isinstance(mute, dict) and "kept" in mute:
+        # plan 写的「挑出多少秒」跟着改，否则日志里那句「挑出 40.8s」跟实际对不上
+        mute["kept"] = now
+    edl_path(edit).write_text(json.dumps(edl, ensure_ascii=False, indent=1),
+                              encoding="utf-8")
+    return {"was": was, "now": now, "cut": round(was - now, 3)}
+
+
 def save_project(edit: Path, proj: dict) -> Path:
     p = project_path(edit)
     p.write_text(json.dumps(proj, ensure_ascii=False, indent=1), encoding="utf-8")
